@@ -4355,14 +4355,15 @@ void GMainWindow::OnSwitchDiskResources(VideoCore::LoadCallbackStage stage, std:
 void GMainWindow::UpdateWindowTitle() {
     const QString full_name = QString::fromUtf8(Common::g_build_fullname);
 
+    (void)full_name;
     if (game_title.isEmpty()) {
-        setWindowTitle(QStringLiteral("Azahar %1").arg(full_name));
+        setWindowTitle(QStringLiteral("Coop Link 3DS"));
     } else {
-        setWindowTitle(QStringLiteral("Azahar %1 | %2").arg(full_name, game_title));
+        setWindowTitle(QStringLiteral("Coop Link 3DS | %1").arg(game_title));
         render_window->setWindowTitle(
-            QStringLiteral("Azahar %1 | %2 | %3").arg(full_name, game_title, tr("Primary Window")));
-        secondary_window->setWindowTitle(QStringLiteral("Azahar %1 | %2 | %3")
-                                             .arg(full_name, game_title, tr("Secondary Window")));
+            QStringLiteral("Coop Link 3DS | %1 | %2").arg(game_title, tr("Primary Window")));
+        secondary_window->setWindowTitle(
+            QStringLiteral("Coop Link 3DS | %1 | %2").arg(game_title, tr("Secondary Window")));
     }
 }
 
