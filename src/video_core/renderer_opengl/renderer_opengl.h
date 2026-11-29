@@ -65,6 +65,7 @@ private:
                                      const Pica::FramebufferConfig& framebuffer,
                                      const Pica::ColorFill& color_fill);
     void DrawScreens(const Layout::FramebufferLayout& layout, bool flipped);
+    void DrawCoopOverlay(const Common::Rectangle<u32>& top_screen);
     void ApplySecondLayerOpacity(float opacity = 1.0f);
     void ResetSecondLayerOpacity();
     void DrawBottomScreen(const Layout::FramebufferLayout& layout,
@@ -89,6 +90,7 @@ private:
 
     // OpenGL object IDs
     OGLVertexArray vertex_array;
+    OGLTexture coop_overlay;
     OGLBuffer vertex_buffer;
     OGLProgram shader;
     OGLFramebuffer screenshot_framebuffer;

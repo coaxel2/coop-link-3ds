@@ -492,6 +492,19 @@ GMainWindow::GMainWindow(Core::System& system_)
     render_window->setWindowIcon(azahar_icon);
     secondary_window->setWindowIcon(azahar_icon);
 
+    // Pokemon Coop's test lab: never on the screen of whoever uses this computer, from the window's
+    // very first showing (here, in the constructor): off screen, and on Windows a tool window (no
+    // taskbar button, not in Alt+Tab) that takes no focus.
+    if (getenv("AZAHAR_LAB") && !getenv("AZAHAR_LAB_SHOW")) {
+#ifdef _WIN32
+        setWindowFlags(windowFlags() | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+#endif
+#ifdef __APPLE__
+        setWindowFlag(Qt::FramelessWindowHint); // macOS keeps a titled window on screen
+#endif
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setGeometry(-20000, 100, 800, 600);
+    }
     show();
 
 #ifdef __APPLE__
@@ -4568,6 +4581,13 @@ int LaunchQtFrontend(int argc, char* argv[]) {
     system.RegisterMicPermissionCheck(&AppleAuthorization::CheckAuthorizationForMicrophone);
 #endif
 
+    if (getenv("AZAHAR_LAB")) {
+        // Test lab: never on the screen of whoever uses this computer.  A tool window that takes no
+        // focus (Qt gives it that style from its first appearance): no taskbar button, never active.
+        main_window.setWindowFlags(main_window.windowFlags() | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+        main_window.setAttribute(Qt::WA_ShowWithoutActivating);
+        main_window.setGeometry(-20000, 100, 800, 600);
+    }
     main_window.show();
 
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, &main_window,

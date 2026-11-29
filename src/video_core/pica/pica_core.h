@@ -24,6 +24,12 @@ namespace VideoCore {
 class RasterizerInterface;
 }
 
+namespace UsumModel {
+struct Model;
+struct Part;
+struct Draw;
+} // namespace UsumModel
+
 namespace Pica {
 
 class DebugContext;
@@ -140,6 +146,13 @@ private:
     void DrawImmediate();
 
     void DrawArrays(bool is_indexed);
+    void DrawArraysOnce(bool is_indexed);
+
+    // Co-op, the real model of the others: this draw of the hero as the PICA sees it (its
+    // signature, then the whole record), and a part of another player drawn again.
+    u32 HeroSignature() const;
+    void CaptureHeroPart(bool is_indexed, UsumModel::Model& model, UsumModel::Part& part);
+    void DrawModelPart(const UsumModel::Draw& draw);
 
     void LoadVertices(bool is_indexed);
 

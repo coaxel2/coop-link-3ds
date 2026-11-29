@@ -13,6 +13,7 @@
 #include "video_core/renderer_opengl/gl_state.h"
 #include "video_core/renderer_opengl/gl_texture_mailbox.h"
 #include "video_core/renderer_opengl/post_processing_opengl.h"
+#include "core/usum_coop.h"
 #include "video_core/renderer_opengl/renderer_opengl.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 
@@ -717,6 +718,7 @@ void RendererOpenGL::DrawScreens(const Layout::FramebufferLayout& layout, bool f
     glUniform1i(uniform_layer, 0);
     if (!Settings::values.swap_screen.GetValue()) {
         DrawTopScreen(layout, top_screen);
+        DrawCoopOverlay(top_screen);
         glUniform1i(uniform_layer, 0);
         ApplySecondLayerOpacity(layout.bottom_opacity);
         DrawBottomScreen(layout, bottom_screen);
@@ -725,6 +727,7 @@ void RendererOpenGL::DrawScreens(const Layout::FramebufferLayout& layout, bool f
         glUniform1i(uniform_layer, 0);
         ApplySecondLayerOpacity(layout.top_opacity);
         DrawTopScreen(layout, top_screen);
+        DrawCoopOverlay(top_screen);
     }
 
     if (layout.additional_screen_enabled) {
@@ -736,6 +739,51 @@ void RendererOpenGL::DrawScreens(const Layout::FramebufferLayout& layout, bool f
         }
     }
     ResetSecondLayerOpacity();
+}
+
+// The co-op partner, over the top screen: a transparent image, in the screen's upright direction.
+void RendererOpenGL::DrawCoopOverlay(const Common::Rectangle<u32>& top_screen) {
+    const u32* pixels = UsumCoop::OverlayPixels();
+    if (!pixels || isSecondaryWindow) {
+        return;
+    }
+    if (coop_overlay.handle == 0) {
+        coop_overlay.Create();
+        state.texture_units[0].texture_2d = coop_overlay.handle;
+        state.Apply();
+        glActiveTexture(GL_TEXTURE0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, UsumCoop::kOverlayWidth, UsumCoop::kOverlayHeight, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
+    const float x = static_cast<float>(top_screen.left);
+    const float y = static_cast<float>(top_screen.top);
+    const float w = static_cast<float>(top_screen.GetWidth());
+    const float h = static_cast<float>(top_screen.GetHeight());
+    const std::array<ScreenRectVertex, 4> vertices = {{
+        ScreenRectVertex(x, y, 0.0f, 0.0f),
+        ScreenRectVertex(x + w, y, 1.0f, 0.0f),
+        ScreenRectVertex(x, y + h, 0.0f, 1.0f),
+        ScreenRectVertex(x + w, y + h, 1.0f, 1.0f),
+    }};
+    const OpenGLState before = state;
+    state.texture_units[0].texture_2d = coop_overlay.handle;
+    state.texture_units[0].sampler = samplers[0].handle;
+    state.blend.enabled = true;
+    state.blend.rgb_equation = GL_FUNC_ADD;
+    state.blend.a_equation = GL_FUNC_ADD;
+    state.blend.src_rgb_func = GL_SRC_ALPHA;
+    state.blend.dst_rgb_func = GL_ONE_MINUS_SRC_ALPHA;
+    state.blend.src_a_func = GL_ONE;
+    state.blend.dst_a_func = GL_ZERO;
+    state.Apply();
+    glActiveTexture(GL_TEXTURE0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, UsumCoop::kOverlayWidth, UsumCoop::kOverlayHeight, GL_RGBA,
+                    GL_UNSIGNED_BYTE, pixels);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices.data());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    state = before;
+    state.Apply();
 }
 
 void RendererOpenGL::ApplySecondLayerOpacity(float opacity) {

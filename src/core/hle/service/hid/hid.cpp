@@ -18,6 +18,8 @@
 #include "core/hle/kernel/shared_memory.h"
 #include "core/hle/kernel/shared_page.h"
 #include "core/hle/service/hid/hid.h"
+#include "core/usum_coop.h"
+#include "core/usum_lab.h"
 #include "core/hle/service/hid/hid_spvr.h"
 #include "core/hle/service/hid/hid_user.h"
 #include "core/hle/service/ir/ir_rst.h"
@@ -216,6 +218,7 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         state.select.Assign(buttons[Select - BUTTON_HID_BEGIN]->GetStatus());
         state.debug.Assign(buttons[Debug - BUTTON_HID_BEGIN]->GetStatus());
         state.gpio14.Assign(buttons[Gpio14 - BUTTON_HID_BEGIN]->GetStatus());
+        state.hex |= UsumLab::ForcedPad();
 
         // Get current circle pad position and update circle pad direction
         float circle_pad_x_f, circle_pad_y_f;
@@ -239,6 +242,7 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         circle_pad_old_x.push_back(circle_pad_new_x);
         circle_pad_old_y.erase(circle_pad_old_y.begin());
         circle_pad_old_y.push_back(circle_pad_new_y);
+        UsumLab::ForcedCircle(circle_pad_x, circle_pad_y);
 
         system.Movie().HandlePadAndCircleStatus(state, circle_pad_x, circle_pad_y);
 
@@ -247,6 +251,11 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         state.circle_down.Assign(direction.down);
         state.circle_left.Assign(direction.left);
         state.circle_right.Assign(direction.right);
+        state.hex = UsumCoop::GameButtons(state.hex);
+        if (UsumCoop::ModHoldsInput()) {
+            circle_pad_x = 0;
+            circle_pad_y = 0;
+        }
 
         mem->pad.current_state.hex = state.hex;
         mem->pad.index = next_pad_index;
@@ -292,6 +301,17 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         touch_entry.x = static_cast<u16>(x * Core::kScreenBottomWidth);
         touch_entry.y = static_cast<u16>(y * Core::kScreenBottomHeight);
         touch_entry.valid.Assign(pressed ? 1 : 0);
+        {
+            u16 labX, labY;
+            if (UsumLab::ForcedTouch(labX, labY)) {
+                touch_entry.x = labX;
+                touch_entry.y = labY;
+                touch_entry.valid.Assign(1);
+            }
+        }
+        if (UsumCoop::ModHoldsInput()) {
+            touch_entry.valid.Assign(0);
+        }
 
         system.Movie().HandleTouchStatus(touch_entry);
     }

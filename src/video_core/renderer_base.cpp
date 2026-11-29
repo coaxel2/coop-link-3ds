@@ -7,6 +7,8 @@
 #include "core/frontend/emu_window.h"
 #include "core/tracer/recorder.h"
 #include "video_core/debug_utils/debug_utils.h"
+#include "core/usum_coop.h"
+#include "core/usum_lab.h"
 #include "video_core/renderer_base.h"
 
 namespace VideoCore {
@@ -47,6 +49,8 @@ void RendererBase::EndFrame() {
 
     render_window.PollEvents();
 
+    UsumLab::FrameUpdate(system);
+    UsumCoop::FrameUpdate(system);
     system.frame_limiter.DoFrameLimiting(system.CoreTiming().GetGlobalTimeUs());
     system.perf_stats->BeginSystemFrame();
 }

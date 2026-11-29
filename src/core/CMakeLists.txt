@@ -35,6 +35,14 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     cheats/gateway_cheat.cpp
     cheats/gateway_cheat.h
     core.cpp
+    CoopNuzlocke.h
+    CoopBlackjack.h
+    CoopRoulette.h
+    usum_coop.cpp
+    usum_coop.h
+    usum_lab.cpp
+    usum_lab.h
+    usum_pk7.h
     core.h
     core_timing.cpp
     core_timing.h
@@ -506,6 +514,9 @@ create_target_directory_groups(citra_core)
 
 target_link_libraries(citra_core PUBLIC citra_common PRIVATE audio_core network video_core)
 target_link_libraries(citra_core PRIVATE Boost::boost Boost::serialization Boost::iostreams httplib)
+if (WIN32)
+    target_link_libraries(citra_core PRIVATE crypt32)
+endif()
 target_link_libraries(citra_core PUBLIC dds-ktx PRIVATE cryptopp fmt lodepng open_source_archives)
 
 if (ENABLE_WEB_SERVICE)

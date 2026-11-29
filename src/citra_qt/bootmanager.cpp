@@ -530,6 +530,9 @@ void GRenderWindow::closeEvent(QCloseEvent* event) {
 }
 
 void GRenderWindow::keyPressEvent(QKeyEvent* event) {
+    if (getenv("AZAHAR_LAB") && !getenv("AZAHAR_LAB_KEYS")) {
+        return;
+    }
     InputCommon::GetKeyboard()->PressKey(event->key());
 }
 

@@ -10,6 +10,10 @@
 #include "core/core.h"
 #include "core/memory.h"
 #include "video_core/debug_utils/debug_utils.h"
+#include <cstdlib>
+#include "core/usum_coop.h"
+#include "core/usum_lab.h"
+#include "core/usum_model.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/vertex_loader.h"
 #include "video_core/rasterizer_interface.h"
@@ -1045,6 +1049,331 @@ void PicaCore::DrawImmediate() {
 }
 
 void PicaCore::DrawArrays(bool is_indexed) {
+    if (UsumLab::CapturingDraws()) {
+        UsumLab::OnDraw(vs_setup.uniforms);
+    }
+    if (UsumLab::WantsProgram()) {
+        UsumLab::OnProgram(vs_setup.GetProgramCode().data(), vs_setup.GetSwizzleData().data(),
+                           regs.internal.vs.main_offset.Value(), UsumLab::DrawIndex());
+    }
+    if (!UsumCoop::WantsDraws()) {
+        DrawArraysOnce(is_indexed);
+        return;
+    }
+    UsumCoop::OnDraw(vs_setup.uniforms);
+    if (UsumLab::CapturingDraws()) {
+        const auto& fb = regs.internal.framebuffer;
+        UsumLab::OnDrawInfo(fb.framebuffer.GetColorBufferPhysicalAddress(), fb.framebuffer.GetDepthBufferPhysicalAddress(),
+                            u32(fb.framebuffer.width.Value()), u32(fb.framebuffer.height.Value()),
+                            u32(regs.internal.rasterizer.scissor_test.mode.Value()),
+                            u32(fb.output_merger.depth_test_enable.Value()), u32(fb.output_merger.depth_test_func.Value()),
+                            u32(fb.output_merger.depth_write_enable.Value()), u32(fb.output_merger.stencil_test.enable.Value()),
+                            u32(regs.internal.rasterizer.cull_mode.Value()), regs.internal.pipeline.num_vertices);
+    }
+    DrawArraysOnce(is_indexed);
+    // The other players: the hero's own mesh drawn again for each one, its bones where they stand.
+    const auto& attributes = regs.internal.pipeline.vertex_attributes;
+    const u32 meshKey = attributes.GetPhysicalBaseAddress() + attributes.attribute_loaders[0].data_offset +
+                        regs.internal.pipeline.index_array.offset * 7;
+    if (UsumCoop::IsHeroDraw(vs_setup.uniforms, meshKey, regs.internal.pipeline.num_vertices)) {
+        // The real model: each part of this player's hero recorded once, for the others.
+        if (UsumCoop::RealModel()) {
+            const u32 signature = HeroSignature();
+            int part = UsumCoop::HeroPartId(signature);
+            if (part < 0) {
+                UsumModel::Part record;
+                CaptureHeroPart(is_indexed, UsumCoop::LocalModel(), record);
+                part = UsumCoop::AddHeroPart(std::move(record), signature);
+            }
+            UsumCoop::TagHeroPart(part);
+        }
+        const auto saved = vs_setup.uniforms;
+        std::vector<UsumModel::Draw> draws;
+        for (int partner = 0; partner < UsumCoop::kMaxPartners; partner++) {
+            // Their own hero, when their model is here: all its parts, once a frame.
+            if (UsumCoop::PartnerModelDraws(partner, saved, draws)) {
+                for (const UsumModel::Draw& d : draws) {
+                    DrawModelPart(d);
+                }
+                draws.clear();
+                continue;
+            }
+            if (UsumCoop::MoveToPartner(partner, vs_setup.uniforms)) {
+                vs_setup.uniforms_dirty = true;
+                if (UsumLab::CapturingDraws()) {
+                    UsumLab::OnDraw(vs_setup.uniforms);
+                }
+                DrawArraysOnce(is_indexed);
+                vs_setup.uniforms = saved;
+                vs_setup.uniforms_dirty = true;
+            }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Co-op, the real model of the others (UsumModel).
+// ---------------------------------------------------------------------------
+
+namespace {
+// Registers a part of another player is drawn with but that stay ours: the frame's buffers,
+// viewport, scissor, depth range and clipping, the scene's lights (sources and global ambient:
+// the other player stands in our light), and what only the command lists use.
+constexpr std::pair<u32, u32> kOurRegs[] = {{0x000, 0x040}, {0x041, 0x045}, {0x047, 0x04F}, {0x065, 0x069},
+                                           {0x06D, 0x06E}, {0x110, 0x140}, {0x140, 0x1C2}, {0x232, 0x246},
+                                           {0x280, 0x2B0}};
+constexpr u32 kTextureAddressReg[3] = {0x85, 0x95, 0x9D};
+
+u32 TextureBytes(const TexturingRegs::TextureConfig& config, TexturingRegs::TextureFormat format) {
+    const u32 nibbles = TexturingRegs::NibblesPerPixel(format);
+    u32 w = config.width, h = config.height, total = 0;
+    for (u32 level = 0; level <= config.lod.max_level && level < 8; level++) {
+        total += w * h * nibbles / 2;
+        w = std::max<u32>(w / 2, 8);
+        h = std::max<u32>(h / 2, 8);
+    }
+    return total;
+}
+} // namespace
+
+u32 PicaCore::HeroSignature() const {
+    const auto& r = regs.internal.reg_array;
+    u32 h = 2166136261u;
+    const auto mix = [&h](u32 v) { h = (h ^ v) * 16777619u; };
+    for (u32 k = 0x200; k < 0x22B; k++) {
+        mix(r[k]);                      // vertex arrays, indices, count, offset
+    }
+    for (u32 k : {0x040u, 0x0C0u, 0x0C1u, 0x100u, 0x101u, 0x2BAu}) {
+        mix(r[k]);                      // culling, first combiner, blending, shader entry
+    }
+    const auto textures = regs.internal.texturing.GetTextures();
+    for (const auto& t : textures) {
+        mix(t.enabled ? t.config.GetPhysicalAddress() : 0);
+    }
+    return h;
+}
+
+void PicaCore::CaptureHeroPart(bool is_indexed, UsumModel::Model& model, UsumModel::Part& part) {
+    const auto& pipeline = regs.internal.pipeline;
+    const auto& va = pipeline.vertex_attributes;
+    const PAddr base = va.GetPhysicalBaseAddress();
+    // A run of emulated memory, readable in one piece.
+    const auto readable = [this](PAddr addr, u32 size) -> const u8* {
+        if (size == 0) {
+            return nullptr;
+        }
+        u8* a = memory.GetPhysicalPointer(addr);
+        u8* b = memory.GetPhysicalPointer(addr + size - 1);
+        return a && b && b - a == ptrdiff_t(size - 1) ? a : nullptr;
+    };
+    part.vertices = pipeline.num_vertices;
+    part.indexed = is_indexed ? 1 : 0;
+    part.regs = regs.internal.reg_array;
+    u32 vmin = 0, vmax = 0;
+    if (is_indexed) {
+        const bool wide = pipeline.index_array.format != 0;
+        const PAddr addr = base + pipeline.index_array.offset;
+        const u32 size = part.vertices * (wide ? 2 : 1);
+        rasterizer->FlushRegion(addr, size);
+        const u8* src = readable(addr, size);
+        if (!src) {
+            return;
+        }
+        vmin = 0xFFFF;
+        for (u32 k = 0; k < part.vertices; k++) {
+            const u32 v = wide ? u32(src[2 * k]) | (u32(src[2 * k + 1]) << 8) : src[k];
+            vmin = std::min(vmin, v);
+            vmax = std::max(vmax, v);
+        }
+        part.index = UsumModel::AddBlock(model, src, size);
+    } else {
+        vmin = pipeline.vertex_offset;
+        vmax = vmin + std::max<u32>(part.vertices, 1) - 1;
+    }
+    part.vertexMin = vmin;
+    for (int l = 0; l < UsumModel::kLoaders; l++) {
+        const auto& loader = va.attribute_loaders[l];
+        if (loader.component_count == 0 || loader.byte_count == 0) {
+            continue;
+        }
+        const u32 stride = loader.byte_count;
+        const PAddr addr = base + loader.data_offset + vmin * stride;
+        const u32 size = (vmax - vmin + 1) * stride;
+        rasterizer->FlushRegion(addr, size);
+        if (const u8* src = readable(addr, size)) {
+            part.loaders[l] = UsumModel::AddBlock(model, src, size);
+        }
+    }
+    const auto textures = regs.internal.texturing.GetTextures();
+    for (int t = 0; t < 3; t++) {
+        const auto& tex = textures[t];
+        if (!tex.enabled || (t == 0 && tex.config.type != TexturingRegs::TextureConfig::Texture2D)) {
+            continue;
+        }
+        const PAddr addr = tex.config.GetPhysicalAddress();
+        const u32 size = TextureBytes(tex.config, tex.format);
+        rasterizer->FlushRegion(addr, size);
+        if (const u8* src = readable(addr, size)) {
+            part.textures[t] = UsumModel::AddBlock(model, src, size);
+        }
+    }
+    for (int k = 0; k < 96; k++) {
+        const auto& v = vs_setup.uniforms.f[k];
+        part.f[k * 4 + 0] = v.x.ToFloat32();
+        part.f[k * 4 + 1] = v.y.ToFloat32();
+        part.f[k * 4 + 2] = v.z.ToFloat32();
+        part.f[k * 4 + 3] = v.w.ToFloat32();
+    }
+    for (int k = 0; k < 16; k++) {
+        part.b[k] = vs_setup.uniforms.b[k] ? 1 : 0;
+    }
+    for (int k = 0; k < 4; k++) {
+        part.i[k * 4 + 0] = vs_setup.uniforms.i[k].x;
+        part.i[k * 4 + 1] = vs_setup.uniforms.i[k].y;
+        part.i[k * 4 + 2] = vs_setup.uniforms.i[k].z;
+        part.i[k * 4 + 3] = vs_setup.uniforms.i[k].w;
+    }
+    for (int k = 0; k < 16; k++) {
+        const auto& v = input_default_attributes[k];
+        part.defaults[k * 4 + 0] = v.x.ToFloat32();
+        part.defaults[k * 4 + 1] = v.y.ToFloat32();
+        part.defaults[k * 4 + 2] = v.z.ToFloat32();
+        part.defaults[k * 4 + 3] = v.w.ToFloat32();
+    }
+    part.lut = UsumModel::AddBlock(model, reinterpret_cast<const u8*>(lighting.luts.data()), sizeof(lighting.luts));
+    std::vector<u8> program(sizeof(ProgramCode) + sizeof(SwizzleData));
+    std::memcpy(program.data(), vs_setup.GetProgramCode().data(), sizeof(ProgramCode));
+    std::memcpy(program.data() + sizeof(ProgramCode), vs_setup.GetSwizzleData().data(), sizeof(SwizzleData));
+    part.program = UsumModel::AddBlock(model, program.data(), program.size());
+}
+
+void PicaCore::DrawModelPart(const UsumModel::Draw& d) {
+    const UsumModel::Model& m = *d.model;
+    const UsumModel::Part& p = *d.part;
+    if (m.where.size() != m.blocks.size()) {
+        return;
+    }
+    auto& r = regs.internal.reg_array;
+    const std::array<u32, RegsInternal::NUM_REGS> savedRegs = r;
+    std::array<u32, RegsInternal::NUM_REGS> next = p.regs;
+    for (const auto& [from, to] : kOurRegs) {
+        for (u32 k = from; k < to; k++) {
+            next[k] = r[k];
+        }
+    }
+    // Their data where we put it: the vertex arrays from the start of FCRAM.
+    constexpr u32 kBase = Memory::FCRAM_PADDR;
+    next[0x200] = (next[0x200] & ~0x1FFFFFFEu) | ((kBase / 16) << 1);
+    for (int l = 0; l < UsumModel::kLoaders; l++) {
+        if (p.loaders[l] < 0) {
+            continue;
+        }
+        const u32 stride = (next[0x203 + 3 * l + 2] >> 16) & 0xFF;
+        const u32 addr = m.where[p.loaders[l]] - p.vertexMin * stride;
+        next[0x203 + 3 * l] = (next[0x203 + 3 * l] & 0xF0000000) | ((addr - kBase) & 0x0FFFFFFF);
+    }
+    if (p.index >= 0) {
+        next[0x227] = (next[0x227] & 0xF0000000) | ((m.where[p.index] - kBase) & 0x0FFFFFFF);
+    }
+    for (int t = 0; t < 3; t++) {
+        if (p.textures[t] >= 0) {
+            const u32 reg = kTextureAddressReg[t];
+            next[reg] = (next[reg] & 0xF0000000) | ((m.where[p.textures[t]] / 8) & 0x0FFFFFFF);
+        }
+    }
+    r = next;
+
+    // Their uniforms, their pose, our camera (the rows the game says).
+    const Uniforms savedUniforms = vs_setup.uniforms;
+    Uniforms& u = vs_setup.uniforms;
+    for (int k = 0; k < 96; k++) {
+        if (d.ours[k]) {
+            continue;
+        }
+        u.f[k].x = f24::FromFloat32(p.f[k * 4 + 0]);
+        u.f[k].y = f24::FromFloat32(p.f[k * 4 + 1]);
+        u.f[k].z = f24::FromFloat32(p.f[k * 4 + 2]);
+        u.f[k].w = f24::FromFloat32(p.f[k * 4 + 3]);
+    }
+    for (int b = 0; b < UsumModel::kMaxBones; b++) {
+        if (!(d.mask & (1u << b)) || d.firstBone + b * 3 + 2 >= 96) {
+            continue;
+        }
+        for (int row = 0; row < 3; row++) {
+            auto& v = u.f[d.firstBone + b * 3 + row];
+            v.x = f24::FromFloat32(d.bones[b][row][0]);
+            v.y = f24::FromFloat32(d.bones[b][row][1]);
+            v.z = f24::FromFloat32(d.bones[b][row][2]);
+            v.w = f24::FromFloat32(d.bones[b][row][3]);
+        }
+    }
+    for (int k = 0; k < 16; k++) {
+        u.b[k] = p.b[k] != 0;
+    }
+    for (int k = 0; k < 4; k++) {
+        u.i[k] = Common::Vec4<u8>{p.i[k * 4], p.i[k * 4 + 1], p.i[k * 4 + 2], p.i[k * 4 + 3]};
+    }
+    vs_setup.uniforms_dirty = true;
+    const AttributeBuffer savedDefaults = input_default_attributes;
+    for (int k = 0; k < 16; k++) {
+        auto& v = input_default_attributes[k];
+        v.x = f24::FromFloat32(p.defaults[k * 4 + 0]);
+        v.y = f24::FromFloat32(p.defaults[k * 4 + 1]);
+        v.z = f24::FromFloat32(p.defaults[k * 4 + 2]);
+        v.w = f24::FromFloat32(p.defaults[k * 4 + 3]);
+    }
+    // Their lighting tables and shader, only when they differ from ours.
+    std::vector<u8> savedLuts;
+    if (p.lut >= 0 && m.blocks[p.lut].size() == sizeof(lighting.luts) &&
+        std::memcmp(lighting.luts.data(), m.blocks[p.lut].data(), sizeof(lighting.luts)) != 0) {
+        savedLuts.assign(reinterpret_cast<const u8*>(lighting.luts.data()),
+                         reinterpret_cast<const u8*>(lighting.luts.data()) + sizeof(lighting.luts));
+        std::memcpy(lighting.luts.data(), m.blocks[p.lut].data(), sizeof(lighting.luts));
+        lighting.lut_dirty = Lighting::LutAllDirty;
+    }
+    std::unique_ptr<ProgramCode> savedCode;
+    std::unique_ptr<SwizzleData> savedSwizzle;
+    if (p.program >= 0 && m.blocks[p.program].size() == sizeof(ProgramCode) + sizeof(SwizzleData) &&
+        (std::memcmp(vs_setup.GetProgramCode().data(), m.blocks[p.program].data(), sizeof(ProgramCode)) != 0 ||
+         std::memcmp(vs_setup.GetSwizzleData().data(), m.blocks[p.program].data() + sizeof(ProgramCode),
+                     sizeof(SwizzleData)) != 0)) {
+        savedCode = std::make_unique<ProgramCode>(vs_setup.GetProgramCode());
+        savedSwizzle = std::make_unique<SwizzleData>(vs_setup.GetSwizzleData());
+        auto code = std::make_unique<ProgramCode>();
+        auto swizzle = std::make_unique<SwizzleData>();
+        std::memcpy(code->data(), m.blocks[p.program].data(), sizeof(ProgramCode));
+        std::memcpy(swizzle->data(), m.blocks[p.program].data() + sizeof(ProgramCode), sizeof(SwizzleData));
+        vs_setup.UpdateProgramCode(*code);
+        vs_setup.UpdateSwizzleData(*swizzle);
+    }
+    const auto savedTopology = primitive_assembler.GetTopology();
+    primitive_assembler.Reconfigure(regs.internal.pipeline.triangle_topology);
+    dirty_regs.SetAllDirty();
+    if (UsumLab::CapturingDraws()) {
+        UsumLab::OnDraw(vs_setup.uniforms);
+    }
+
+    DrawArraysOnce(p.indexed != 0);
+
+    // Everything back as the game left it.
+    r = savedRegs;
+    vs_setup.uniforms = savedUniforms;
+    vs_setup.uniforms_dirty = true;
+    input_default_attributes = savedDefaults;
+    if (!savedLuts.empty()) {
+        std::memcpy(lighting.luts.data(), savedLuts.data(), savedLuts.size());
+        lighting.lut_dirty = Lighting::LutAllDirty;
+    }
+    if (savedCode) {
+        vs_setup.UpdateProgramCode(*savedCode);
+        vs_setup.UpdateSwizzleData(*savedSwizzle);
+    }
+    primitive_assembler.Reconfigure(savedTopology);
+    dirty_regs.SetAllDirty();
+}
+
+void PicaCore::DrawArraysOnce(bool is_indexed) {
     MICROPROFILE_SCOPE(GPU_Drawing);
 
     // Track vertex in the debug recorder.
