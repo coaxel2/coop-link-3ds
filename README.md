@@ -1,3 +1,27 @@
+<h1 align="center">Coop Link 3DS</h1>
+
+<p align="center">The Nintendo 3DS emulator of <a href="https://github.com/coaxel2/coop-link-releases">Coop Link</a>: play the Pokémon 3DS games together online, see each other on the map, trade, battle and join a friend.</p>
+
+**Coop Link 3DS is a fork of [Azahar](https://github.com/azahar-emu/azahar) 2126.2**, itself the continuation of Citra.
+All credit for the emulator goes to the Azahar and Citra teams. It stays under the same licence, the GNU GPL
+(see `license.txt`).
+
+What Coop Link 3DS adds (`src/core/usum_*`, `src/core/Coop*.h` and the hooks in the renderer):
+
+- your friend drawn on your map in X, Y, Omega Ruby, Alpha Sapphire, Sun, Moon, Ultra Sun and Ultra Moon, live, with their own look;
+- trade, real 1v1 battles on the spot and "Join" (warp next to a friend), from the A menu;
+- news and speech bubbles between players, Soul Link and level cap mods, the Roulette.
+
+The first Coop Link commit is the Windows build; the second one adds what macOS and Linux need.
+
+No game, ROM, key, firmware or save is included or distributed. You need your own legally dumped games.
+Coop Link is a fan project, not affiliated with or endorsed by Nintendo, Game Freak or The Pokémon Company.
+
+> **FR** : Coop Link 3DS est l'émulateur 3DS de Coop Link, un fork d'Azahar 2126.2 sous licence GPL.
+> Il ajoute la co-op en ligne aux jeux Pokémon 3DS : se voir sur la carte, échanger, combattre, rejoindre un ami.
+
+<hr>
+
 ![Azahar Emulator](https://azahar-emu.org/resources/images/logo/azahar-name-and-logo.svg)
 
 ![Current Release](https://img.shields.io/github/v/release/azahar-emu/azahar?label=Current%20Release)
