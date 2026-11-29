@@ -4581,12 +4581,19 @@ int LaunchQtFrontend(int argc, char* argv[]) {
     system.RegisterMicPermissionCheck(&AppleAuthorization::CheckAuthorizationForMicrophone);
 #endif
 
-    if (getenv("AZAHAR_LAB")) {
-        // Test lab: never on the screen of whoever uses this computer.  A tool window that takes no
-        // focus (Qt gives it that style from its first appearance): no taskbar button, never active.
-        main_window.setWindowFlags(main_window.windowFlags() | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+    if (getenv("AZAHAR_LAB") && !getenv("AZAHAR_LAB_SHOW")) {
+        // Test lab: off screen, and never in the way of whoever uses this computer.
         main_window.setAttribute(Qt::WA_ShowWithoutActivating);
+#ifdef __APPLE__
+        // macOS keeps a titled window on screen, whatever the geometry asked for.
+        main_window.setWindowFlag(Qt::FramelessWindowHint);
+#endif
         main_window.setGeometry(-20000, 100, 800, 600);
+#ifdef _WIN32
+        // A tool window that takes no focus (Qt gives it that style from its first appearance): no
+        // taskbar button, never active.
+        main_window.setWindowFlags(main_window.windowFlags() | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+#endif
     }
     main_window.show();
 

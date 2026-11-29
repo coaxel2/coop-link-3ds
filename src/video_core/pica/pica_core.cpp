@@ -1049,6 +1049,32 @@ void PicaCore::DrawImmediate() {
 }
 
 void PicaCore::DrawArrays(bool is_indexed) {
+    if (UsumLab::TracingDraws()) {
+        const auto& fb = regs.internal.framebuffer;
+        const auto& om = fb.output_merger;
+        const auto& tex = regs.internal.texturing;
+        char line[400];
+        snprintf(line, sizeof(line),
+                 "c=%08x d=%08x fmt=%u %ux%u blend=%u logic=%u eq=%u/%u src=%u/%u dst=%u/%u mask=%u%u%u%u "
+                 "alpha=%u z=%u/%u/%u st=%u t0=%u:%08x:%u t1=%u:%08x:%u t2=%u:%08x:%u fog=%u n=%u",
+                 fb.framebuffer.GetColorBufferPhysicalAddress(), fb.framebuffer.GetDepthBufferPhysicalAddress(),
+                 u32(fb.framebuffer.color_format.Value()), u32(fb.framebuffer.width.Value()),
+                 u32(fb.framebuffer.height.Value()), u32(om.alphablend_enable.Value()), u32(om.logic_op.Value()),
+                 u32(om.alpha_blending.blend_equation_rgb.Value()), u32(om.alpha_blending.blend_equation_a.Value()),
+                 u32(om.alpha_blending.factor_source_rgb.Value()), u32(om.alpha_blending.factor_source_a.Value()),
+                 u32(om.alpha_blending.factor_dest_rgb.Value()), u32(om.alpha_blending.factor_dest_a.Value()),
+                 u32(om.red_enable.Value()), u32(om.green_enable.Value()), u32(om.blue_enable.Value()),
+                 u32(om.alpha_enable.Value()), u32(om.alpha_test.enable.Value()), u32(om.depth_test_enable.Value()),
+                 u32(om.depth_test_func.Value()), u32(om.depth_write_enable.Value()), u32(om.stencil_test.enable.Value()),
+                 u32(tex.main_config.texture0_enable.Value()), tex.texture0.GetPhysicalAddress(), u32(tex.texture0_format.Value()),
+                 u32(tex.main_config.texture1_enable.Value()), tex.texture1.GetPhysicalAddress(), u32(tex.texture1_format.Value()),
+                 u32(tex.main_config.texture2_enable.Value()), tex.texture2.GetPhysicalAddress(), u32(tex.texture2_format.Value()),
+                 u32(tex.fog_mode.Value()), regs.internal.pipeline.num_vertices);
+        UsumLab::TraceDraw(line);
+    }
+    if (UsumLab::SkipThisDraw()) {
+        return;
+    }
     if (UsumLab::CapturingDraws()) {
         UsumLab::OnDraw(vs_setup.uniforms);
     }

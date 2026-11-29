@@ -932,8 +932,17 @@ std::unordered_map<UserPath, std::string> g_paths;
 std::unordered_map<UserPath, std::string> g_default_paths;
 } // namespace
 
-void SetUserPath(const std::string& path) {
+void SetUserPath(const std::string& requested_path) {
     std::string& user_path = g_paths[UserPath::UserDir];
+
+    // Pokemon Coop: the launcher gives every party its own folder, outside the app bundle.
+    std::string path = requested_path;
+    if (const char* coop_dir = getenv("POKECOOP_AZAHAR_USER"); path.empty() && coop_dir && *coop_dir) {
+        path = coop_dir;
+        if (path.back() != '/') {
+            path += '/';
+        }
+    }
 
     if (!path.empty() && CreateFullPath(path)) {
         LOG_INFO(Common_Filesystem, "Using {} as the user directory", path);

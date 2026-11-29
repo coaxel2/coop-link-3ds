@@ -11,6 +11,7 @@
 #include "core/frontend/emu_window.h"
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
+#include "core/usum_coop.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vk_memory_util.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -57,7 +58,7 @@ constexpr std::array<f32, 4 * 4> MakeOrthographicMatrix(u32 width, u32 height) {
 }
 
 constexpr static std::array<vk::DescriptorSetLayoutBinding, 1> PRESENT_BINDINGS = {{
-    {0, vk::DescriptorType::eCombinedImageSampler, 3, vk::ShaderStageFlagBits::eFragment},
+    {0, vk::DescriptorType::eCombinedImageSampler, 4, vk::ShaderStageFlagBits::eFragment},
 }};
 
 namespace {
@@ -156,6 +157,12 @@ RendererVulkan::~RendererVulkan() {
         vmaDestroyImage(instance.GetAllocator(), info.texture.image, info.texture.allocation);
     }
 
+    if (coop_overlay.image) {
+        device.destroyImageView(coop_overlay.image_view);
+        vmaDestroyImage(instance.GetAllocator(), coop_overlay.image, coop_overlay.allocation);
+        vmaDestroyBuffer(instance.GetAllocator(), coop_overlay_staging, coop_overlay_staging_alloc);
+    }
+
     device.destroyPipeline(cursor_pipeline);
     device.destroyShaderModule(cursor_vertex_shader);
     device.destroyShaderModule(cursor_fragment_shader);
@@ -194,6 +201,11 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
     }
 
     renderpass_cache.EndRendering();
+    UploadCoopOverlay();
+    update_queue.AddImageSampler(present_set, 0, 3,
+                                 coop_overlay.image_view ? coop_overlay.image_view
+                                                         : screen_infos[0].image_view,
+                                 sampler);
     scheduler.Record([this, layout, frame, present_set,
                       renderpass = main_present_window.Renderpass(),
                       index = current_pipeline](vk::CommandBuffer cmdbuf) {
@@ -231,6 +243,139 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
         cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, present_pipelines[index]);
         cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, present_set, {});
+    });
+}
+
+void RendererVulkan::UploadCoopOverlay() {
+    const u32* pixels = UsumCoop::OverlayPixels();
+    coop_overlay_visible = pixels != nullptr;
+    if (!pixels) {
+        return;
+    }
+    constexpr u32 width = UsumCoop::kOverlayWidth;
+    constexpr u32 height = UsumCoop::kOverlayHeight;
+    constexpr vk::DeviceSize size = width * height * 4;
+    if (!coop_overlay.image) {
+        const vk::ImageCreateInfo image_info = {
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+        };
+        const VmaAllocationCreateInfo image_alloc = {
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        };
+        VkImage image{};
+        VkImageCreateInfo raw_image_info = static_cast<VkImageCreateInfo>(image_info);
+        if (vmaCreateImage(instance.GetAllocator(), &raw_image_info, &image_alloc, &image,
+                           &coop_overlay.allocation, nullptr) != VK_SUCCESS) {
+            coop_overlay_visible = false;
+            return;
+        }
+        coop_overlay.image = vk::Image{image};
+        coop_overlay.image_view = instance.GetDevice().createImageView({
+            .image = coop_overlay.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .subresourceRange{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                              .baseMipLevel = 0,
+                              .levelCount = 1,
+                              .baseArrayLayer = 0,
+                              .layerCount = 1},
+        });
+        const vk::BufferCreateInfo buffer_info = {
+            .size = size,
+            .usage = vk::BufferUsageFlagBits::eTransferSrc,
+        };
+        const VmaAllocationCreateInfo buffer_alloc = {
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                     VMA_ALLOCATION_CREATE_MAPPED_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+        VkBuffer buffer{};
+        VkBufferCreateInfo raw_buffer_info = static_cast<VkBufferCreateInfo>(buffer_info);
+        VmaAllocationInfo mapped{};
+        if (vmaCreateBuffer(instance.GetAllocator(), &raw_buffer_info, &buffer_alloc, &buffer,
+                            &coop_overlay_staging_alloc, &mapped) != VK_SUCCESS) {
+            coop_overlay_visible = false;
+            return;
+        }
+        coop_overlay_staging = vk::Buffer{buffer};
+        coop_overlay_mapped = mapped.pMappedData;
+    }
+    // Only names: a line torn with a frame still being copied would not show.
+    std::memcpy(coop_overlay_mapped, pixels, size);
+    vmaFlushAllocation(instance.GetAllocator(), coop_overlay_staging_alloc, 0, VK_WHOLE_SIZE);
+    scheduler.Record([image = coop_overlay.image, buffer = coop_overlay_staging](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange range{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                              .baseMipLevel = 0,
+                                              .levelCount = 1,
+                                              .baseArrayLayer = 0,
+                                              .layerCount = 1};
+        const vk::ImageMemoryBarrier to_copy = {
+            .srcAccessMask = vk::AccessFlagBits::eShaderRead,
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader,
+                               vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, to_copy);
+        const vk::BufferImageCopy copy = {
+            .imageSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                              .mipLevel = 0,
+                              .baseArrayLayer = 0,
+                              .layerCount = 1},
+            .imageExtent = {UsumCoop::kOverlayWidth, UsumCoop::kOverlayHeight, 1},
+        };
+        cmdbuf.copyBufferToImage(buffer, image, vk::ImageLayout::eTransferDstOptimal, copy);
+        const vk::ImageMemoryBarrier to_read = {
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eFragmentShader, {}, {}, {}, to_read);
+    });
+}
+
+void RendererVulkan::DrawCoopOverlay(const Common::Rectangle<u32>& top_screen) {
+    if (!coop_overlay_visible || !coop_overlay.image || isSecondaryWindow) {
+        return;
+    }
+    const float x = static_cast<float>(top_screen.left);
+    const float y = static_cast<float>(top_screen.top);
+    const float w = static_cast<float>(top_screen.GetWidth());
+    const float h = static_cast<float>(top_screen.GetHeight());
+    const std::array<ScreenRectVertex, 4> vertices = {{
+        ScreenRectVertex(x, y, 0.0f, 0.0f),
+        ScreenRectVertex(x + w, y, 1.0f, 0.0f),
+        ScreenRectVertex(x, y + h, 0.0f, 1.0f),
+        ScreenRectVertex(x + w, y + h, 1.0f, 1.0f),
+    }};
+    const u64 size = sizeof(ScreenRectVertex) * vertices.size();
+    auto [data, offset, invalidate] = vertex_buffer.Map(size, 16);
+    std::memcpy(data, vertices.data(), size);
+    vertex_buffer.Commit(size);
+    draw_info.screen_id_l = 3;
+    scheduler.Record([this, offset = offset, info = draw_info](vk::CommandBuffer cmdbuf) {
+        const u32 first_vertex = static_cast<u32>(offset) / sizeof(ScreenRectVertex);
+        cmdbuf.pushConstants(*present_pipeline_layout,
+                             vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eVertex,
+                             0, sizeof(info), &info);
+        cmdbuf.bindVertexBuffers(0, vertex_buffer.Handle(), {0});
+        cmdbuf.draw(4, 1, first_vertex, 0);
     });
 }
 
@@ -1035,6 +1180,7 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
 
     if (!Settings::values.swap_screen.GetValue()) {
         DrawTopScreen(layout, top_screen);
+        DrawCoopOverlay(top_screen);
         draw_info.layer = 0;
         if (layout.bottom_opacity < 1) {
             ApplySecondLayerOpacity(layout.bottom_opacity);
@@ -1047,6 +1193,7 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
             ApplySecondLayerOpacity(layout.top_opacity);
         }
         DrawTopScreen(layout, top_screen);
+        DrawCoopOverlay(top_screen);
     }
 
     if (layout.additional_screen_enabled) {

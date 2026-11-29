@@ -18,7 +18,7 @@ layout (push_constant, std140) uniform DrawInfo {
     int reverse_interlaced;
 };
 
-layout (set = 0, binding = 0) uniform sampler2D screen_textures[3];
+layout (set = 0, binding = 0) uniform sampler2D screen_textures[4];
 
 vec4 GetScreen(int screen_id) {
 #ifdef ARRAY_DYNAMIC_INDEX
@@ -31,10 +31,18 @@ vec4 GetScreen(int screen_id) {
         return texture(screen_textures[1], frag_tex_coord);
     case 2:
         return texture(screen_textures[2], frag_tex_coord);
+    case 3:
+        return texture(screen_textures[3], frag_tex_coord);
     }
 #endif
 }
 
 void main() {
     color = GetScreen(screen_id_l);
+    // Pokemon Coop: slot 3 is the names over the top screen, drawn only where there is text.
+    if (screen_id_l == 3 && color.a < 0.5) {
+        discard;
+    }
+    // A 3DS screen has no transparency: what games leave in alpha must not reach the output.
+    color.a = 1.0;
 }

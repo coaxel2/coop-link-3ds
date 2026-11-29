@@ -143,6 +143,15 @@ private:
     u32 current_pipeline = 0;
 
     std::array<ScreenInfo, 3> screen_infos{};
+
+    // Pokemon Coop: the names over the top screen (no OpenGL on macOS).
+    void UploadCoopOverlay();
+    void DrawCoopOverlay(const Common::Rectangle<u32>& top_screen);
+    TextureInfo coop_overlay{};
+    vk::Buffer coop_overlay_staging{};
+    VmaAllocation coop_overlay_staging_alloc{};
+    void* coop_overlay_mapped = nullptr;
+    bool coop_overlay_visible = false;
     PresentUniformData draw_info{};
     vk::ClearColorValue clear_color{};
 
