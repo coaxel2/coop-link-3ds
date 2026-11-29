@@ -36,7 +36,6 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     cheats/gateway_cheat.h
     core.cpp
     CoopNuzlocke.h
-    CoopBlackjack.h
     CoopRoulette.h
     usum_coop.cpp
     usum_coop.h

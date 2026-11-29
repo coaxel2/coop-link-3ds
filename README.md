@@ -12,8 +12,6 @@ What Coop Link 3DS adds (`src/core/usum_*`, `src/core/Coop*.h` and the hooks in 
 - trade, real 1v1 battles on the spot and "Join" (warp next to a friend), from the A menu;
 - news and speech bubbles between players, Soul Link and level cap mods, the Roulette.
 
-The first Coop Link commit is the Windows build; the second one adds what macOS and Linux need.
-
 No game, ROM, key, firmware or save is included or distributed. You need your own legally dumped games.
 Coop Link is a fan project, not affiliated with or endorsed by Nintendo, Game Freak or The Pokémon Company.
 
