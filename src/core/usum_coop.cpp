@@ -2040,11 +2040,11 @@ void CoopFrame(Core::System& system) {
                 gTitle = title;
                 st.usum = true;
                 st.posHeader = g->posHeader;
-                // The real model, in the 7th generation and in X and Y (tested on 2026-12-01, boy and
-                // girl, indoors and out); Omega Ruby and Alpha Sapphire only on demand until tested the
-                // same way (only two boys in the truck so far).  USUM_REAL_MODEL=0 or 1 forces it.
+                // The real model, in the 7th generation and the 6th (X and Y, Omega Ruby and Alpha
+                // Sapphire: tested on 2026-12-01, boy and girl, indoors and out).  USUM_REAL_MODEL=0 for
+                // the old way.
                 const char* real = getenv("USUM_REAL_MODEL");
-                st.realModel = real ? strcmp(real, "0") != 0 : (title != kOmegaRuby && title != kAlphaSapphire);
+                st.realModel = real ? strcmp(real, "0") != 0 : true;
             } else if (gGtiOn && IsPmdTitle(title)) {
                 gGen7 = &kGtiGame;
                 gTitle = title;
