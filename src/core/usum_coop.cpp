@@ -186,6 +186,10 @@ bool gGtiOn = false;              // POKECOOP_GTI et le titre des Portes de l'In
 // Les deux Donjon Mystere 3DS (meme moteur) : Les Portes de l'Infini et Mega (pmd_smd.h, POKECOOP_SMD=1).
 bool IsPmdTitle(u64 title) { return title == PmdGti::kTitle || title == PmdSmd::kTitle; }
 u32 gGtiSeen = 0;                 // st.frame ou le dessin du heros (c82) etait a la place lue en memoire
+// Le partenaire du joueur dans un donjon (le centre de sa case) : ses dessins partent avec la pose du
+// heros, a leur place relative, et les autres le voient aussi.
+bool gGtiPartner = false;
+float gGtiPartnerX = 0, gGtiPartnerZ = 0;
 const Gen7Game* gGen7 = &kUsum;   // the running game's, once known
 u64 gTitle = 0;                   // the running game's title, once known
 // COMBATTRE and REJOINDRE exist in the running game (Ultra Moon's stubs moved, or the 6th's).
@@ -229,6 +233,7 @@ enum : u8 {
     kModel = 8,     // a piece of the player's real model: u32 id, u32 total, u32 offset, then the bytes
     kModelAsk = 9,  // a model came with blocks this player never got: everyone sends theirs whole again
     kGtiSeed = 10,  // Les Portes de l'Infini : la graine partagee de l'hote (u32), chaque seconde
+    kPmdKo = 11,    // Donjon Mystere 3DS : un ennemi mis K.O. ici (PmdGti::KoShare::Event)
 };
 
 // A player's pose: each part of their hero, as the bones of that draw relative to the body's
@@ -411,6 +416,8 @@ struct State {
     bool soulResend = false;     // someone joined: the Soul Link state again
     std::deque<std::vector<u8>> tradeOut;                    // the menu between two players: to send,
     std::deque<std::pair<int, std::vector<u8>>> tradeIn;     // and what came (seat, message)
+    std::deque<PmdGti::KoShare::Event> koOut;                // Donjon Mystere 3DS : les K.O. faits ici,
+    std::deque<PmdGti::KoShare::Event> koIn;                 // et ceux des autres
 
     // Emulation thread only.
     Partner partners[kSeats];
@@ -686,6 +693,10 @@ std::string Collect(u8 seat, std::chrono::steady_clock::time_point& lastPos, std
         }
     }
     st.tradeOut.clear();
+    for (const PmdGti::KoShare::Event& e : st.koOut) {
+        AppendFrame(out, seat, kPmdKo, &e, sizeof(e));
+    }
+    st.koOut.clear();
     const auto now = std::chrono::steady_clock::now();
     // Nothing before the player has been on the field once (the title screen).
     if (st.out.magic[0] == 'U' && (st.outDirty || now - lastPos > std::chrono::seconds(1))) {
@@ -784,6 +795,13 @@ void Deliver(int seat, u8 kind, const std::string& data) {
         }
         break;
     }
+    case kPmdKo:
+        if (data.size() == sizeof(PmdGti::KoShare::Event) && st.koIn.size() < 256) {
+            PmdGti::KoShare::Event e;
+            memcpy(&e, data.data(), sizeof(e));
+            st.koIn.push_back(e);
+        }
+        break;
     case kGtiSeed:
         if (seat == 0 && data.size() == sizeof(u32)) {   // seule celle de l'hote compte
             memcpy(&st.gtiSeedIn, data.data(), sizeof(u32));
@@ -988,7 +1006,8 @@ void RunHost() {
             std::string data;
             int got = 0;
             while (ok && (got = l.Next(seat, kind, data)) == 1) {
-                if (kind != kPos && kind != kPose && kind != kSoul && kind != kTrade && kind != kModel && kind != kModelAsk) {
+                if (kind != kPos && kind != kPose && kind != kSoul && kind != kTrade && kind != kModel && kind != kModelAsk &&
+                    kind != kPmdKo) {
                     continue;
                 }
                 std::string frame;
@@ -2134,8 +2153,13 @@ void CoopFrame(Core::System& system) {
     if (gtiMode) {
         // La case du heros (ou sa place glissante pendant un pas) ; montree aux autres seulement si
         // le dessin du heros y tombe (une carte fixe en relief a d'autres coordonnees).
-        const bool known = gTitle == PmdSmd::kTitle ? PmdSmd::HeroPosition(memory, *process, gtiPlace)
-                                                     : PmdGti::HeroPosition(memory, *process, gtiPlace);
+        // Dans un donjon la case du heros, au village et dans les maisons sa place au sol.
+        const bool known = gTitle == PmdSmd::kTitle
+                               ? (PmdSmd::HeroPosition(memory, *process, gtiPlace) || PmdSmd::GroundPosition(memory, *process, gtiPlace))
+                               : (PmdGti::HeroPosition(memory, *process, gtiPlace) || PmdGti::GroundPosition(memory, *process, gtiPlace));
+        gGtiPartner = known && gtiPlace.partner;
+        gGtiPartnerX = gtiPlace.partnerX;
+        gGtiPartnerZ = gtiPlace.partnerZ;
         if (known) {
             st.ownX = gtiPlace.x;
             st.ownY = gtiPlace.y;
@@ -2495,6 +2519,7 @@ bool IsHeroDraw(const Pica::Uniforms& u, u32 meshKey, u32 vertices) {
     // dernier corps dessine.  Seul un corps dont la racine tombe sur la place du heros compte.
     const bool gtiMode = gGtiOn && IsPmdTitle(gTitle);
     bool gtiAtHero = true;
+    bool gtiAtPartner = false;
     if (gtiMode) {
         const auto axial = [&u](int row, int axis) {
             const float v[3] = {u.f[row].x.ToFloat32(), u.f[row].y.ToFloat32(), u.f[row].z.ToFloat32()};
@@ -2507,6 +2532,11 @@ bool IsHeroDraw(const Pica::Uniforms& u, u32 meshKey, u32 vertices) {
         if (gtiAtHero) {
             gGtiSeen = st.frame;
         }
+        // Le corps du partenaire, a sa case (pres de son centre : un pas en cours le deplace d'une
+        // case au plus ; 0.75 garde a l'ecart un ennemi sur la case voisine en general).
+        gtiAtPartner = !gtiAtHero && gGtiPartner && !marker && vertices > 4 &&
+                       std::fabs(u.f[fb].w.ToFloat32() - gGtiPartnerX) < 0.75f &&
+                       std::fabs(u.f[fb + 2].w.ToFloat32() - gGtiPartnerZ) < 0.75f;
     }
     if (st.cameraAge > 3) {
         return false;
@@ -2545,7 +2575,7 @@ bool IsHeroDraw(const Pica::Uniforms& u, u32 meshKey, u32 vertices) {
         }
         const bool follows = st.drawIndex - st.lastHeroDraw <= 2;
         st.rootDraw = close;
-        if (close || (around && (known || follows))) {
+        if (close || (around && (known || follows)) || gtiAtPartner) {
             st.lastHeroDraw = st.drawIndex;
             if (!known) {
                 auto& slot = st.heroMeshes[st.nextMesh++ % 64];
@@ -5724,6 +5754,8 @@ struct GtiState {
     PmdGti::SeedPatch patch;
     bool smd = false;           // Mega (pmd_smd.h) : POKECOOP_SMD, POKECOOP_SMD_SEED, son propre talon
     PmdSmd::SeedPatch patchSmd;
+    PmdGti::KoShare ko;         // K.O. et experience partages dans les donjons
+    u32 koFrame = 0;
     u32 roomSeed = 0;           // la graine de l'hote, tiree une fois pour toute la session (Mega et Portes)
 };
 GtiState gti;
@@ -5777,6 +5809,33 @@ bool GtiFrame(Core::System& system) {
         gti.patchSmd.Apply(system, gti.shared, gti.labSeed || (st.online && gti.link));
     } else {
         gti.patch.Apply(system, gti.shared, gti.labSeed || (st.online && gti.link));
+    }
+    // K.O. et experience partages : chaque jeu garde ses tours, seul l'etat des ennemis voyage.
+    if (process && st.online && gti.link) {
+        auto& memory = system.Memory();
+        PmdGti::HeroPlace place;
+        const bool inDungeon = gti.smd ? PmdSmd::HeroPosition(memory, *process, place) : PmdGti::HeroPosition(memory, *process, place);
+        const PmdGti::KoLayout& layout = gti.smd ? PmdSmd::kKoSmd : PmdGti::kKoGti;
+        std::deque<PmdGti::KoShare::Event> in;
+        {
+            std::lock_guard g(st.lock);
+            in.swap(st.koIn);
+        }
+        if (inDungeon && place.unit0) {
+            for (const PmdGti::KoShare::Event& e : in) {
+                gti.ko.Apply(memory, *process, place.unit0, place.zone, layout, e);
+            }
+            std::vector<PmdGti::KoShare::Event> mine;
+            gti.ko.Scan(memory, *process, place.unit0, place.zone, layout, ++gti.koFrame, mine);
+            if (!mine.empty()) {
+                std::lock_guard g(st.lock);
+                for (const auto& e : mine) {
+                    if (st.koOut.size() < 64) {
+                        st.koOut.push_back(e);
+                    }
+                }
+            }
+        }
     }
     // L'ami affiche : le chemin de la 6e generation (CoopFrame, IsHeroDraw, MoveToPartner).
     if (!st.ghosts.empty() || st.online) {

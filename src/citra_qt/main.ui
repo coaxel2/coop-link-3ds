@@ -11,7 +11,7 @@
    </rect>
   </property>
   <property name="windowTitle">
-   <string notr="true">Azahar</string>
+   <string notr="true">Coop Link 3DS</string>
   </property>
   <property name="windowIcon">
    <iconset>
@@ -78,7 +78,7 @@
     </widget>
     <widget class="QMenu" name="menu_Open_Folder">
      <property name="title">
-      <string>Open Azahar Folder</string>
+      <string>Open Coop Link 3DS Folder</string>
      </property>
      <addaction name="action_Open_Citra_Folder"/>
      <addaction name="action_Open_NAND_Folder"/>
@@ -238,10 +238,8 @@
      <string>Help</string>
     </property>
     <addaction name="separator"/>
-    <addaction name="action_Report_Compatibility"/>
     <addaction name="separator"/>
     <addaction name="action_Open_Log_Folder"/>
-    <addaction name="action_FAQ"/>
     <addaction name="action_About"/>
    </widget>
    <addaction name="menu_File"/>
@@ -350,7 +348,7 @@
   </action>
   <action name="action_About">
    <property name="text">
-    <string>About Azahar</string>
+    <string>About Coop Link 3DS</string>
    </property>
    <property name="menuRole">
     <enum>QAction::AboutRole</enum>
@@ -582,7 +580,7 @@
     <string>Open Log Folder</string>
    </property>
    <property name="toolTip">
-    <string>Opens the Azahar Log folder</string>
+    <string>Opens the Coop Link 3DS Log folder</string>
    </property>
   </action>
   <action name="action_Screen_Layout_Default">

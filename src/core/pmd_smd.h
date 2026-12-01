@@ -69,6 +69,7 @@ constexpr u32 kSeedWord = 25;
 using PmdGti::Bl;
 using PmdGti::FloorSeed;
 using PmdGti::HeroPlace;
+using PmdGti::NameHash;
 using PmdGti::Readable;
 using PmdGti::SharedFromNatural;
 
@@ -106,6 +107,11 @@ inline u32 NaturalSeed(Memory::MemorySystem& m, const Kernel::Process& p) {
 constexpr u32 kOffLeader = 0x370, kOffHeroGrid = 0xC, kOffHeroCell = 0x1C;
 constexpr u32 kOffLeaderEntity = 0x64, kOffEntityRender = 0xBC, kOffRenderPos = 0x3C;
 constexpr u32 kRenderVtable = 0x008A6EB0;
+// Les unites de la grille se suivent (pas de 0x710 depuis celle du heros) ; l'equipe a la vtable
+// 0x8A7084, les ennemis 0x8A80B4 (VU au labo le 2026-11-20).
+constexpr u32 kUnitStride = 0x710, kTeamVtable = 0x008A7084;
+// K.O. et experience partages (PmdGti::KoShare) : voir pmd_gti.h.
+constexpr PmdGti::KoLayout kKoSmd = {kUnitStride, kTeamVtable, 0x008A80B4, 0x008A89B4, 0x1DC, 0x1D4, 0x18, 0x18C, 0};
 
 inline bool HeroPosition(Memory::MemorySystem& m, const Kernel::Process& p, HeroPlace& out) {
     const u32 d = DungeonObject(m, p);
@@ -146,6 +152,66 @@ inline bool HeroPosition(Memory::MemorySystem& m, const Kernel::Process& p, Hero
         }
     }
     out.zone = 0x53000000u | (u32(m.Read8(d + kOffDungeonId)) << 16) | (m.Read32(d + kOffFloor) & 0xFFFF);
+    out.unit0 = grid;
+    out.partner = false;
+    for (u32 i = 1; i < 4; i++) {
+        const u32 unit = grid + kUnitStride * i;
+        if (!Readable(m, p, unit, 0x24) || m.Read32(unit) != kTeamVtable) {
+            continue;
+        }
+        const s32 cx = s32(m.Read32(unit + kOffHeroCell)), cy = s32(m.Read32(unit + kOffHeroCell + 4));
+        if (cx >= 0 && cx <= 200 && cy >= 0 && cy <= 200) {
+            out.partner = true;
+            out.partnerX = float(cx) + 0.5f;
+            out.partnerZ = float(cy) + 0.5f;
+            break;
+        }
+    }
+    return true;
+}
+
+// Hors donjon (le "sol" : Bourg-Calme, les maisons ; VU au labo le 2026-12-01, maison de Nuzleaf et
+// village) : le gestionnaire G = [0x967578] (vtable 0x89D168) ; [G+0x9C] = le personnage que le joueur
+// dirige (P, P-4 un objet de vtable 0x8AA064 quand c'est un personnage ; pendant une scene, un autre
+// objet) : x en P+0x18, z en P+0x1C, la hauteur du sol en P+0x20 (2.07 sur la place, 0 dans la maison),
+// la racine des os c25 du corps dessine a 0.03 pres.  [G+0x20] n'est pas toujours le heros (au village,
+// un autre personnage).  Le nom de la carte en UTF-16 en G+0xA8 ("TW00_HOME01" la maison, "TW00_ALL"
+// le village) fait la zone.  [0x967490] (le donjon) vaut 0 au sol.
+constexpr u32 kGroundGlobal = 0x00967578, kGroundVtable = 0x0089D168;
+constexpr u32 kOffGroundPlayer = 0x9C, kOffGroundName = 0xA8;
+constexpr u32 kActorVtable = 0x008AA064, kOffPlayerX = 0x18, kOffPlayerZ = 0x1C, kOffPlayerY = 0x20;
+
+inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, HeroPlace& out) {
+    if (DungeonObject(m, p) || !Readable(m, p, kGroundGlobal, 4)) {
+        return false;
+    }
+    const u32 g = m.Read32(kGroundGlobal);
+    if (!g || !Readable(m, p, g, kOffGroundName + 48) || m.Read32(g) != kGroundVtable) {
+        return false;
+    }
+    const u32 player = m.Read32(g + kOffGroundPlayer);
+    if (player < 4 || !Readable(m, p, player - 4, kOffPlayerY + 8) || m.Read32(player - 4) != kActorVtable) {
+        return false;   // pas de personnage dirige (une scene)
+    }
+    float f[3];
+    const u32 offs[3] = {kOffPlayerX, kOffPlayerY, kOffPlayerZ};
+    for (int i = 0; i < 3; i++) {
+        const u32 v = m.Read32(player + offs[i]);
+        memcpy(&f[i], &v, 4);
+        if (!std::isfinite(f[i]) || std::fabs(f[i]) > 2000.0f) {
+            return false;
+        }
+    }
+    const u32 name = NameHash(m, g + kOffGroundName);
+    if (!name) {
+        return false;
+    }
+    out.x = f[0];
+    out.y = f[1];
+    out.z = f[2];
+    out.cellX = out.cellY = -1;
+    out.sliding = true;
+    out.zone = 0x54000000u | name;   // 'T'
     return true;
 }
 
