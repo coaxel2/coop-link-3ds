@@ -418,6 +418,7 @@ struct State {
     std::vector<u32> ownShapes;              // the vertex counts of the hero's last whole frame of draws
     std::deque<std::vector<u8>> ghostPoses;  // test lab: the player's last poses
     int heroDrawThisFrame = 0;               // which part of the hero is being drawn
+    int currentPart = -1;                    // the number of the hero's part being drawn (real model)
     u32 currentVertices = 0;
     int poseParts = 0;                       // drawn with a player's own pose, for the log
     int poseBytes = 0;                       // the size of the last pose, for the log
@@ -2039,10 +2040,11 @@ void CoopFrame(Core::System& system) {
                 gTitle = title;
                 st.usum = true;
                 st.posHeader = g->posHeader;
-                // The real model: tested in the 7th generation; the 6th (bones in the world, its own
-                // palette) only on demand until tested, the old way otherwise.
+                // The real model, in the 7th generation and in X and Y (tested on 2026-12-01, boy and
+                // girl, indoors and out); Omega Ruby and Alpha Sapphire only on demand until tested the
+                // same way (only two boys in the truck so far).  USUM_REAL_MODEL=0 or 1 forces it.
                 const char* real = getenv("USUM_REAL_MODEL");
-                st.realModel = real ? strcmp(real, "0") != 0 : !g->worldBones;
+                st.realModel = real ? strcmp(real, "0") != 0 : (title != kOmegaRuby && title != kAlphaSapphire);
             } else if (gGtiOn && IsPmdTitle(title)) {
                 gGen7 = &kGtiGame;
                 gTitle = title;
@@ -2210,6 +2212,7 @@ void CoopFrame(Core::System& system) {
     }
     st.capture.clear();
     st.heroDrawThisFrame = 0;
+    st.currentPart = -1;
     for (Partner& p : st.partners) {
         p.partsUsed = 0;
     }
@@ -2290,18 +2293,6 @@ void CoopFrame(Core::System& system) {
                     }
                     r->id = in.modelDoneId;
                     r->Index();
-                    // The 6th generation: their parts drawn with the shader program the game has
-                    // loaded for our own hero, never with theirs.  The boy's hero carries a program
-                    // the girl's has not; drawn with it (our camera in rows 86-92, the bones from 25),
-                    // the girl's room was destroyed (dark, bands, the girl gone) and a blue line
-                    // crossed the boy's screen.  X, 2026-12-01, one switch at a time: their model in
-                    // memory but not drawn, rooms intact; drawn without their program, rooms intact
-                    // and each hero drawn (lab switch USUM_MODEL_DEBUG, removed since).
-                    if (gGen7->worldBones) {
-                        for (auto& part : r->model.parts) {
-                            part.program = -1;
-                        }
-                    }
                     p.remote = r;               // the old one's memory is freed by FreePools
                     char line[300];
                     snprintf(line, sizeof(line), "modele recu du siege %d : %s compresse=%zu", s, Describe(r->model).c_str(), in.modelDone.size());
@@ -2684,11 +2675,20 @@ int AddHeroPart(UsumModel::Part&& part, u32 signature) {
 }
 
 void TagHeroPart(int part) {
+    st.currentPart = part;
     if (part <= 0 || part > 250 || st.capture.size() != size_t(st.heroDrawThisFrame + 1)) {
         return;
     }
     PoseDraw& d = st.capture.back();
     d.vertices = (d.vertices & 0xFFFFFF) | (u32(part) << 24);
+}
+
+// A draw of the frame's main picture: it writes depth (test on, depth written, the buffer's depth
+// writable).  The 6th generation draws first, outdoors, other passes of its own around the hero
+// (15 or 16 draws, no depth written) whose picture never reaches the screen as it is.
+bool WritesDepth(const UsumModel::Part& part) {
+    const u32 depth = part.regs[0x107];
+    return (depth & 1) && (depth & 0x1000) && part.regs[0x115] != 0;
 }
 
 bool PartnerModelDraws(int partner, const Pica::Uniforms& u, std::vector<UsumModel::Draw>& draws) {
@@ -2720,13 +2720,46 @@ bool PartnerModelDraws(int partner, const Pica::Uniforms& u, std::vector<UsumMod
             return false;                // a part their model does not have yet
         }
     }
+    // The 6th generation: their hero joins our main picture, at our first part that writes depth
+    // (outdoors in X the hero's first draws belong to another pass: their parts drawn there were
+    // never seen, 2026-12-01).  Before it, nothing drawn and not the old way either.
+    size_t first = 0;
+    if (gGen7->worldBones) {
+        const UsumModel::Part* ours = nullptr;
+        for (const UsumModel::Part& q : st.localModel.parts) {
+            if (st.currentPart > 0 && q.id == u32(st.currentPart)) {
+                ours = &q;
+            }
+        }
+        if (!ours || !WritesDepth(*ours)) {
+            return true;
+        }
+        // Their own draws before their first part that writes depth: that other pass, left out.
+        while (first < p.pose.size() && !WritesDepth(m.parts[r.byId[p.pose[first].vertices >> 24]])) {
+            first++;
+        }
+        if (first == p.pose.size()) {
+            first = 0;
+        }
+    }
     p.modelFrame = st.frame;
     float rootView[3][4];
     Multiply(st.boneView, p.root, rootView);
-    for (const PoseDraw& d : p.pose) {
+    for (size_t k = first; k < p.pose.size(); k++) {
+        const PoseDraw& d = p.pose[k];
+        const UsumModel::Part& part = m.parts[r.byId[d.vertices >> 24]];
+        // The 6th generation records with the hero draws that read the position alone (one vertex
+        // input: no bones, no normal, not the body).  Their program keeps its own matrices in c0-c6,
+        // c32-c35 and c64-c69, where the bones are written here: drawn again, they covered the whole
+        // screen with stretched triangles (the girl's room dark and banded, X, 2026-12-01; their
+        // model drawn 300 times then never: the room whole again).  The body's parts, each with its
+        // own program, are the hero.
+        if (gGen7->worldBones && (part.regs[0x2B9] & 0xF) == 0) {
+            continue;
+        }
         UsumModel::Draw& out = draws.emplace_back();
         out.model = &m;
-        out.part = &m.parts[r.byId[d.vertices >> 24]];
+        out.part = &part;
         out.mask = d.mask;
         out.firstBone = kFirstBone;
         // The camera stays ours: the projection, and the view where the bones are in the world.

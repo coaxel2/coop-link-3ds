@@ -1152,7 +1152,11 @@ constexpr std::pair<u32, u32> kOurRegs[] = {{0x000, 0x040}, {0x041, 0x045}, {0x0
 constexpr u32 kTextureAddressReg[3] = {0x85, 0x95, 0x9D};
 
 u32 TextureBytes(const TexturingRegs::TextureConfig& config, TexturingRegs::TextureFormat format) {
-    const u32 nibbles = TexturingRegs::NibblesPerPixel(format);
+    // The compressed formats (ETC1 4 bits a pixel, ETC1A4 8) are not in NibblesPerPixel: without
+    // them the 6th generation's hero textures outdoors were never recorded (size 0).
+    const u32 nibbles = format == TexturingRegs::TextureFormat::ETC1     ? 1
+                        : format == TexturingRegs::TextureFormat::ETC1A4 ? 2
+                                                                         : TexturingRegs::NibblesPerPixel(format);
     u32 w = config.width, h = config.height, total = 0;
     for (u32 level = 0; level <= config.lod.max_level && level < 8; level++) {
         total += w * h * nibbles / 2;
