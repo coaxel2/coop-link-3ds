@@ -111,7 +111,7 @@ constexpr u32 kRenderVtable = 0x008A6EB0;
 // 0x8A7084, les ennemis 0x8A80B4 (VU au labo le 2026-11-20).
 constexpr u32 kUnitStride = 0x710, kTeamVtable = 0x008A7084;
 // K.O. et experience partages (PmdGti::KoShare) : voir pmd_gti.h.
-constexpr PmdGti::KoLayout kKoSmd = {kUnitStride, kTeamVtable, 0x008A80B4, 0x008A89B4, 0x1DC, 0x1D4, 0x18, 0x18C, 0};
+constexpr PmdGti::KoLayout kKoSmd = {kUnitStride, kTeamVtable, 0x008A80B4, 0x008A89B4, 0x1DC, 0x1D4, 0x18, 0x18C, 0, kOffHeroCell};
 
 inline bool HeroPosition(Memory::MemorySystem& m, const Kernel::Process& p, HeroPlace& out) {
     const u32 d = DungeonObject(m, p);

@@ -2479,9 +2479,9 @@ void CoopFrame(Core::System& system) {
     if (const char* lab = getenv("AZAHAR_LAB"); lab && st.frame % 30 == 0) {
         const std::string path = std::string(lab) + "/coop.txt";
         if (FILE* f = fopen(path.c_str(), "w")) {
-            fprintf(f, "camera=%d field=%d known=%d link=%d zone=%u pos=%.1f,%.1f,%.1f own=%.1f,%.1f,%.1f any=%d | view %.3f %.3f %.3f %.1f | proj %.3f %.3f %.3f %.3f",
-                    camera, field, known, linkUp, zone, x, y, z, ox, oy, ow, anything, st.view[0][0], st.view[0][1], st.view[0][2],
-                    st.view[0][3], st.proj[0][0], st.proj[0][1], st.proj[1][0], st.proj[3][2]);
+            fprintf(f, "camera=%d field=%d known=%d link=%d zone=%u pos=%.1f,%.1f,%.1f own=%.1f,%.1f,%.1f any=%d mate=%d,%.2f,%.2f | view %.3f %.3f %.3f %.1f | proj %.3f %.3f %.3f %.3f",
+                    camera, field, known, linkUp, zone, x, y, z, ox, oy, ow, anything, gGtiPartner ? 1 : 0, gGtiPartnerX, gGtiPartnerZ,
+                    st.view[0][0], st.view[0][1], st.view[0][2], st.view[0][3], st.proj[0][0], st.proj[0][1], st.proj[1][0], st.proj[3][2]);
             for (int s = 0; s < kSeats; s++) {
                 const Partner& p = st.partners[s];
                 if (p.known) {

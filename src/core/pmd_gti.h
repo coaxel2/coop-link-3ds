@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -243,6 +244,8 @@ inline u32 NameHash(Memory::MemorySystem& m, u32 at) {
 // son nom en UTF-16 en +0x14 ("TW_011_SYUKUBA_OUT" le bourg, "TW_010_YADO_IN" l'auberge,
 // "AR_010_KAIDOU" la route).  [[0x8F063C]] (le donjon) est nul hors donjon.
 constexpr u32 kGroundGlobal = 0x008F06EC, kGroundVtable = 0x008274B0, kOffGroundHero = 0x20, kOffGroundPos = 0xA8;
+constexpr u32 kGroundActorSize = 0xA94;   // la taille du bloc, ecrite en +4 de celui du heros
+constexpr int kGroundActors = 16;
 constexpr u32 kMapGlobal = 0x009F0E30, kMapVtable = 0x0082A2B0, kOffMapName = 0x14;
 
 inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, HeroPlace& out) {
@@ -276,6 +279,64 @@ inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, He
     out.cellX = out.cellY = -1;
     out.sliding = true;
     out.zone = 0x54000000u | name;   // 'T'
+    // Le partenaire qui suit (VU au bourg) : les personnages de la carte sont des blocs de
+    // kGroundActorSize octets a la suite de celui du heros, place en +0xA8 ; le partenaire n'a pas de
+    // place fixe parmi eux.  On retient celui qui bouge tout pres du heros (sinon, tant que rien n'a
+    // bouge, le plus proche colle au heros), et on le garde tant qu'il reste pres.
+    static u32 tick = 0, mapSeen = 0;
+    static float lastX[kGroundActors] = {}, lastZ[kGroundActors] = {};
+    static u32 movedAt[kGroundActors] = {};
+    static int mate = 0;
+    tick++;
+    if (name != mapSeen) {
+        mapSeen = name;
+        mate = 0;
+        for (int k = 0; k < kGroundActors; k++) {
+            movedAt[k] = 0;
+            lastX[k] = lastZ[k] = 0.0f;
+        }
+    }
+    int best = 0, stillK = 0;
+    float bestD = 2.5f, still = 1.6f;
+    for (int k = 1; k < kGroundActors; k++) {
+        const u32 b = hero + kGroundActorSize * k;
+        if (!Readable(m, p, b + kOffGroundPos, 12)) {
+            break;
+        }
+        float q[3];
+        for (int i = 0; i < 3; i++) {
+            const u32 v = m.Read32(b + kOffGroundPos + 4 * i);
+            memcpy(&q[i], &v, 4);
+        }
+        if (!std::isfinite(q[0]) || !std::isfinite(q[2])) {
+            continue;
+        }
+        if ((lastX[k] != 0.0f || lastZ[k] != 0.0f) && std::fabs(q[0] - lastX[k]) + std::fabs(q[2] - lastZ[k]) > 0.01f) {
+            movedAt[k] = tick;
+        }
+        lastX[k] = q[0];
+        lastZ[k] = q[2];
+        const float d = std::fabs(q[0] - f[0]) + std::fabs(q[2] - f[2]);
+        if (k == mate && d < 3.0f) {
+            best = k;
+            bestD = -1.0f;   // deja retenu : il reste
+        } else if (bestD >= 0.0f && d < bestD && movedAt[k] && tick - movedAt[k] < 60) {
+            best = k;
+            bestD = d;
+        } else if (bestD >= 0.0f && d < 1.6f && d < still) {
+            stillK = k;   // personne n'a encore bouge : le plus proche, colle au heros (l'arrivee sur la carte)
+            still = d;
+        }
+    }
+    if (!best && stillK) {
+        best = stillK;
+    }
+    mate = best;
+    out.partner = mate != 0;
+    if (out.partner) {
+        out.partnerX = lastX[mate];
+        out.partnerZ = lastZ[mate];
+    }
     return true;
 }
 
@@ -288,19 +349,27 @@ inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, He
 // Mega : memes champs 0x2C plus loin (PV +0x1DC, fiche +0x1D4, experience +0x18), le drapeau en
 // +0x18C, le mot +4 entier a 0, et la classe de l'unite change (0x8A80B4 -> 0x8A89B4).
 struct KoLayout {
-    u32 stride, teamVtable, enemyVtable, deadVtable, hp, record, exp, flag, speciesMask;
+    u32 stride, teamVtable, enemyVtable, deadVtable, hp, record, exp, flag, speciesMask, cell;
 };
-constexpr KoLayout kKoGti = {kUnitStride, kTeamVtable, 0x0082BCD8, 0, 0x1B0, 0x1A8, 0x18, 0x164, 0xFFFF0000};
+constexpr KoLayout kKoGti = {kUnitStride, kTeamVtable, 0x0082BCD8, 0, 0x1B0, 0x1A8, 0x18, 0x164, 0xFFFF0000, 0x18};
 
+// La cle d'un ennemi ne depend pas de sa place dans le tableau : ceux du debut de l'etage gardent leur
+// place (meme graine, meme etage : memes ennemis, memes places, chez tous) ; ceux apparus en cours
+// d'etage recoivent un numero d'apparition (1, 2, 3...), le n-ieme apparu ici est le n-ieme apparu chez
+// l'autre.  En dernier recours : la meme espece, la plus proche de la case du K.O.
 class KoShare {
 public:
     struct Event {
         u32 zone = 0;
         u32 exp = 0;     // ce que le K.O. a rapporte au heros de ce joueur
         u8 slot = 0;
+        u8 cellX = 0, cellY = 0;
+        u8 pad = 0;
         u16 species = 0;
+        u16 spawn = 0;   // 0 : la place du tableau fait foi ; sinon le numero d'apparition sur l'etage
     };
     static constexpr int kSlots = 24;
+    static constexpr u32 kStartFrames = 120;   // un ennemi vu dans ces images est du debut de l'etage
 
     // Chaque image dans un donjon : les ennemis tombes ici (pas ceux qu'un autre a mis K.O.) partent
     // dans `out` une fois l'experience comptee (ou apres trois secondes sans experience).
@@ -312,29 +381,46 @@ public:
         const u32 exp = HeroExp(m, p, unit0, L);
         if (zone != zone_) {
             zone_ = zone;
+            zoneFrame_ = frame;
+            spawns_ = 0;
             for (int i = 0; i < kSlots; i++) {
                 species_[i] = 0;
                 remote_[i] = false;
-                mine_[i] = false;
+                spawn_[i] = 0;
             }
+            mine_.clear();
             pending_.clear();
             lastExp_ = exp;
         }
         for (int i = 1; i < kSlots; i++) {
             const u32 u = unit0 + L.stride * i;
             const u32 vt = m.Read32(u), w4 = m.Read32(u + 4);
+            const u16 sp = u16(L.speciesMask ? w4 >> 16 : w4 & 0xFFFF);
             const bool alive = vt == L.enemyVtable && (w4 & 0xFFFF) && m.Read32(u + L.hp) != 0;
+            if (alive && species_[i] && sp != species_[i]) {
+                species_[i] = 0;   // la place a change d'ennemi sans qu'on le voie tomber
+            }
             if (alive) {
-                species_[i] = u16(w4 >> 16);
+                if (!species_[i]) {
+                    spawn_[i] = frame - zoneFrame_ < kStartFrames ? 0 : u16(++spawns_);
+                }
+                species_[i] = sp;
                 remote_[i] = false;
-                mine_[i] = false;
+                const s32 cx = s32(m.Read32(u + L.cell)), cy = s32(m.Read32(u + L.cell + 4));
+                if (cx >= 0 && cx < 256 && cy >= 0 && cy < 256) {
+                    cellX_[i] = u8(cx);
+                    cellY_[i] = u8(cy);
+                }
             } else if (species_[i]) {
                 if (!remote_[i] && (vt == L.enemyVtable || (L.deadVtable && vt == L.deadVtable))) {
-                    mine_[i] = true;   // tombe ici : son experience est deja comptee
                     Event e;
                     e.zone = zone;
                     e.slot = u8(i);
                     e.species = species_[i];
+                    e.spawn = spawn_[i];
+                    e.cellX = cellX_[i];
+                    e.cellY = cellY_[i];
+                    mine_.push_back(Key(e.slot, e.spawn));   // tombe ici : son experience est deja comptee
                     pending_.push_back({e, frame});
                 }
                 species_[i] = 0;
@@ -356,8 +442,8 @@ public:
         }
     }
 
-    // Un K.O. venu d'un autre joueur : l'ennemi tombe ici aussi (meme etage, meme place du tableau, meme
-    // espece, encore debout) ; l'experience va a l'equipe des qu'on est dans le meme donjon.
+    // Un K.O. venu d'un autre joueur : le meme ennemi tombe ici aussi (meme etage, voir la cle plus haut,
+    // encore debout) ; l'experience va a l'equipe des qu'on est dans le meme donjon.
     void Apply(Memory::MemorySystem& m, const Kernel::Process& p, u32 unit0, u32 zone, const KoLayout& L, const Event& e) {
         if (!Readable(m, p, unit0, L.stride * kSlots) || e.slot == 0 || e.slot >= kSlots) {
             return;
@@ -366,23 +452,53 @@ public:
             return;   // pas dans ce donjon
         }
         if (zone == e.zone) {
-            if (mine_[e.slot]) {
-                return;   // les deux l'ont mis K.O. en meme temps : chacun garde la sienne, pas de double
+            const u32 key = Key(e.slot, e.spawn);
+            for (u32 k : mine_) {
+                if (k == key) {
+                    return;   // les deux l'ont mis K.O. : chacun garde la sienne, pas de double
+                }
             }
-            const u32 u = unit0 + L.stride * e.slot;
-            const u32 w4 = m.Read32(u + 4);
-            if (m.Read32(u) == L.enemyVtable && (w4 & 0xFFFF) && u16(w4 >> 16) == e.species && m.Read32(u + L.hp) != 0) {
+            int target = -1;
+            if (!e.spawn) {
+                if (Alive(m, unit0, L, e.slot) && species_[e.slot] == e.species && !spawn_[e.slot]) {
+                    target = e.slot;
+                }
+            } else {
+                for (int i = 1; i < kSlots; i++) {
+                    if (spawn_[i] == e.spawn && Alive(m, unit0, L, i)) {
+                        target = i;
+                        break;
+                    }
+                }
+            }
+            if (target < 0) {   // en dernier recours : meme espece, la plus proche de la case du K.O.
+                int best = 1 << 30;
+                for (int i = 1; i < kSlots; i++) {
+                    if (species_[i] != e.species || !Alive(m, unit0, L, i)) {
+                        continue;
+                    }
+                    const int d = std::abs(int(cellX_[i]) - int(e.cellX)) + std::abs(int(cellY_[i]) - int(e.cellY));
+                    if (d < best && d <= 12) {
+                        best = d;
+                        target = i;
+                    }
+                }
+            }
+            if (target > 0) {
+                const u32 u = unit0 + L.stride * target;
+                const u32 w4 = m.Read32(u + 4);
                 m.Write32(u + L.hp, 0);
                 m.Write32(u + 4, w4 & L.speciesMask);
                 m.Write32(u + L.flag, 1);
                 if (L.deadVtable) {
                     m.Write32(u, L.deadVtable);
                 }
-                remote_[e.slot] = true;
-                species_[e.slot] = 0;
+                remote_[target] = true;
             }
         }
         if (e.exp && e.exp < 100000) {
+            // L'experience seulement : le jeu fait lui-meme monter de niveau a la fin de l'action suivante
+            // (VU au labo, Portes et Mega : messages, stats, attaques).
             for (int i = 0; i < 4; i++) {
                 const u32 u = unit0 + L.stride * i;
                 if (m.Read32(u) != L.teamVtable) {
@@ -399,14 +515,23 @@ public:
     }
 
 private:
+    static u32 Key(u8 slot, u16 spawn) {
+        return spawn ? 0x10000u | spawn : slot;
+    }
+    static bool Alive(Memory::MemorySystem& m, u32 unit0, const KoLayout& L, int i) {
+        const u32 u = unit0 + L.stride * i;
+        return m.Read32(u) == L.enemyVtable && (m.Read32(u + 4) & 0xFFFF) && m.Read32(u + L.hp) != 0;
+    }
     static u32 HeroExp(Memory::MemorySystem& m, const Kernel::Process& p, u32 unit0, const KoLayout& L) {
         const u32 rec = m.Read32(unit0 + L.record);
         return rec >= 0x00800000 && rec < 0x00B00000 && Readable(m, p, rec + L.exp, 4) ? m.Read32(rec + L.exp) : 0;
     }
-    u32 zone_ = 0, lastExp_ = 0;
+    u32 zone_ = 0, lastExp_ = 0, zoneFrame_ = 0, spawns_ = 0;
     u16 species_[kSlots] = {};
+    u16 spawn_[kSlots] = {};
+    u8 cellX_[kSlots] = {}, cellY_[kSlots] = {};
     bool remote_[kSlots] = {};
-    bool mine_[kSlots] = {};
+    std::vector<u32> mine_;
     std::vector<std::pair<Event, u32>> pending_;
 };
 
