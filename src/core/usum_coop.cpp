@@ -139,6 +139,13 @@ struct Gen7Game {
     u32 busyWord = 0;                  // 6th generation: not zero while a menu of the game is open
     const Gen6Battle* six = nullptr;   // 6th generation: its battle and map change (Gen6Battle)
     u32 realZone = 0;                  // X and Y: the game's zone (u16); `zone` is the map's matrix
+    // 6th generation: not zero while a scene of the game runs (a dialogue, the moves of a script).
+    // Omega Ruby 0x08603AC8 (0x100 in a scene, 0 when the player has the hero; its neighbour
+    // 0x08603A4C the other way), measured on 2026-12-01: the arrival in Littleroot, Mom's lines,
+    // the house, against the truck and the house when free.  REJOINDRE in a scene moved the hero
+    // while the game's script went on: a hero in the truck for the eye, the game still in the
+    // town (the place and the zone never written again, the scene never over).
+    u32 sceneWord = 0;
 };
 constexpr Gen7Game kUsum = {0x30001B20, 0x007B3E38, 0x300019CC, 0x33F7F9B8, 0x310, {0x200, 0x250, 0x258}, 0,
                             {0x7B33C8, 0x71AFB4, 0x649DDC, 0x398FD0, 0x5B9A00, 0x6D4000,
@@ -152,8 +159,8 @@ constexpr Gen7Game kSunMoon = {0x30001B00, 0x0077EBC4, 0x300019AC, 0x34195D84, 0
 // X and Y: no busy word (0x6436B0 is 1 and 0 in X with the menu, but stays 1 in Y, menu or not):
 // the guess from the X key stays (UsumTrade::menuGuess).
 constexpr Gen7Game kXY = {0, 0, 0x00640B2C, 0x08CE1C5C, 0, {0, 0, 0}, 2, {}, 0x0818290C, 0.18f, 25, 20, true, 0, &kXyBattle, 0x08C67180};
-constexpr Gen7Game kOmegaRubyGame = {0, 0, 0x08187BD4, 0x08CF71F0, 0, {0, 0, 0}, 3, {}, 0x08187BF4, 0.18f, 25, 20, true, 0x0066F9CC, &kOrBattle};
-constexpr Gen7Game kAlphaSapphireGame = {0, 0, 0x08187BD4, 0x08CF71F0, 0, {0, 0, 0}, 3, {}, 0x08187BF4, 0.18f, 25, 20, true, 0x0066F9CC, &kAsBattle};
+constexpr Gen7Game kOmegaRubyGame = {0, 0, 0x08187BD4, 0x08CF71F0, 0, {0, 0, 0}, 3, {}, 0x08187BF4, 0.18f, 25, 20, true, 0x0066F9CC, &kOrBattle, 0, 0x08603AC8};
+constexpr Gen7Game kAlphaSapphireGame = {0, 0, 0x08187BD4, 0x08CF71F0, 0, {0, 0, 0}, 3, {}, 0x08187BF4, 0.18f, 25, 20, true, 0x0066F9CC, &kAsBattle, 0, 0x08603AC8};
 const Gen7Game* GameOf(u64 title) {
     if (title == kUltraMoon || title == kUltraSun) {
         return &kUsum;
@@ -2114,6 +2121,9 @@ void CoopFrame(Core::System& system) {
     if (gGen7->busyWord && memory.IsValidVirtualAddress(*process, gGen7->busyWord)) {
         st.gameBusy = memory.Read32(gGen7->busyWord) != 0;
     }
+    if (gGen7->sceneWord && memory.IsValidVirtualAddress(*process, gGen7->sceneWord) && memory.Read32(gGen7->sceneWord) != 0) {
+        st.gameBusy = true;   // a scene: no menu of ours, no REJOINDRE
+    }
     // Outdoors the game rebuilds the player object a little further in the same heap, and an
     // old copy could stay behind: looked for again regularly, the first one found being the live one.
     // The 6th generation keeps the place at a fixed address (zero in a cutscene).
@@ -2280,6 +2290,18 @@ void CoopFrame(Core::System& system) {
                     }
                     r->id = in.modelDoneId;
                     r->Index();
+                    // The 6th generation: their parts drawn with the shader program the game has
+                    // loaded for our own hero, never with theirs.  The boy's hero carries a program
+                    // the girl's has not; drawn with it (our camera in rows 86-92, the bones from 25),
+                    // the girl's room was destroyed (dark, bands, the girl gone) and a blue line
+                    // crossed the boy's screen.  X, 2026-12-01, one switch at a time: their model in
+                    // memory but not drawn, rooms intact; drawn without their program, rooms intact
+                    // and each hero drawn (lab switch USUM_MODEL_DEBUG, removed since).
+                    if (gGen7->worldBones) {
+                        for (auto& part : r->model.parts) {
+                            part.program = -1;
+                        }
+                    }
                     p.remote = r;               // the old one's memory is freed by FreePools
                     char line[300];
                     snprintf(line, sizeof(line), "modele recu du siege %d : %s compresse=%zu", s, Describe(r->model).c_str(), in.modelDone.size());
@@ -2946,7 +2968,7 @@ bool UsumPartyLoaded(Core::System& system);
 // The battle on the spot (below, with the trade's state): whether it can start, start it against
 // another player's party, and how it went.
 bool UsumBattleCan();
-bool UsumBattleStart(const std::vector<CoopTrade::Mon>& theirs);
+bool UsumBattleStart(const std::vector<CoopTrade::Mon>& theirs, const std::string& name);
 int UsumBattleOutcome();
 // The real one against one (UsumDuel, below): the link's words between the two games.
 void UsumDuelRole(int id);
@@ -3429,6 +3451,8 @@ struct NuzlockeState {
 };
 NuzlockeState nz;
 
+bool CoopBattleOn();
+
 void NuzlockeFrame(Core::System& system, bool overlayShown) {
     if (!nz.configured) {
         nz.configured = true;
@@ -3442,6 +3466,12 @@ void NuzlockeFrame(Core::System& system, bool overlayShown) {
     }
     nz.game.system = &system;
     nz.game.misc = rt.money.Located();
+    // A battle between players counts for nothing (as on the GBA): the rules sleep, nothing is sent
+    // or read, until the mod has given the teams back (Ultra Sun, 2026-12-01: a lost duel marked
+    // both of J0's Pokemon dead without this).  The other players' messages wait in st.soulIn.
+    if (CoopBattleOn()) {
+        return;
+    }
     nz.engine.frame(nz.game);
 
     // The other players: what they said, and ours when it is due.
@@ -3714,8 +3744,7 @@ public:
     // COMBATTRE: a trainer battle led by the game against the other player's party, on the spot.
     bool canBattle() override { return free() && UsumBattleCan(); }
     bool startBattle(const std::vector<CoopTrade::Mon>& theirs, const std::string& name) override {
-        (void)name;
-        return free() && UsumBattleStart(theirs);
+        return free() && UsumBattleStart(theirs, name);
     }
     int battleOutcome() override { return UsumBattleOutcome(); }
     void battleLinkRole(int id) override { UsumDuelRole(id); }
@@ -3999,8 +4028,9 @@ TradeState td;
 //     it logs the outcome (event+0x400 low byte: 1 won, 0 lost).
 // TrainerBattleParam: type 0, trainer 1, +8 = 2 (with flags 0x800): no money lost and no trip to
 // the Pokemon Center after a defeat.  The party and the money are put back by the mod once the
-// player is free again (the experience won, the HP and PP spent).  The trainer's name stays the
-// game's.  The mailbox (up to 6 PK7) is in the zero padding at the end of the data (0x6D4000),
+// player is free again (the experience won, the HP and PP spent).  The trainer shown is the other
+// player: their name and their hero's class (UsumBattle::renameFoe and the class hook, 2026-11-30).
+// The mailbox (up to 6 PK7) is in the zero padding at the end of the data (0x6D4000),
 // cleared again after.
 // ---------------------------------------------------------------------------------------------
 constexpr u32 kBattleStub1[] = {
@@ -4195,6 +4225,253 @@ struct UsumBattle {
     Saved saved[6];
     u8 count = 0;
 
+    // ---- The other player as the trainer (7th generation, measured on Ultra Moon on 2026-11-30) ----
+    // CallTrainer loads trainer 1 (Dorothee the Lass in Ultra Moon): her name, class and picture.
+    // The class: hooks in the trainer's loads (below) write our class into the trdata entry just
+    // read while our word says so: the game then gives that class's name in its own language, its
+    // article and its picture: 5 Ace Trainer ("le Topdresseur") for a boy, 4 ("la Topdresseuse")
+    // for a girl, the same numbers in Sun and Moon.  Classes 0 and 1 ("le Dresseur", "la
+    // Dresseuse") are the heroes' but have no picture in a battle (seen in the lab: an empty
+    // background).  Changed after the call, the picture and the article stay the Lass's (seen in
+    // the lab).  The name: after the call, each copy of the trainer's name (StrBuf: vtable, text
+    // pointer to +0x40, capacity u16, length u16; one in the battle's parameter, one the battle
+    // reads) gets the other player's.
+    // Two loads of the trainer's entry read its class: into the battle's parameter (the picture of
+    // the announcement, the class's name and article) and with its party (the picture at the end of
+    // the battle: without this second hook the Lass came back for her last words, seen in the lab).
+    // Each hook is found by the words around it (the same in the four games, checked in each code),
+    // and both stubs read the same class word.
+    struct ClassHook {
+        u32 words[7];                 // the game's words around the load
+        u32 count, index;             // how many to compare, which one is the load
+        u32 code[9];                  // our stub: the game's load, then the class when set
+    };
+    static constexpr ClassHook kClassHooks[2] = {
+        // str r6, [r5] ; ldr r0, [r4, #0xC] ; mov r1, r7 ; str r0, [r5, #4] ; ldrh r0, [r4] (0x431B40
+        // in Ultra Moon) ; and r2, r0, #0xFF ; mov r0, r5
+        {{0xE5856000, 0xE594000C, 0xE1A01007, 0xE5850004, 0xE1D400B0, 0xE20020FF, 0xE1A00005}, 7, 4,
+         {0xE1D400B0,      // ldrh r0, [r4]          the game's own word
+          0xE59FC014,      // ldr r12, [pc, #0x14]   the class word (+0x20)
+          0xE31C0801,      // tst r12, #0x10000      set?
+          0x11A0080C,      // movne r0, r12, lsl #16
+          0x11A00820,      // movne r0, r0, lsr #16  its class
+          0x11C400B0,      // strhne r0, [r4]        into the entry: everything after reads it
+          0xE12FFF1E, 0, 0}},
+        // ldrh r1, [r6] (0x431928 in Ultra Moon) ; and r2, r1, #0xFF ; mov r1, r0 ; ldr r0, [sp, #0x10]
+        {{0xE1D610B0, 0xE20120FF, 0xE1A01000, 0xE59D0010, 0, 0, 0}, 4, 0,
+         {0xE1D610B0,      // ldrh r1, [r6]
+          0xE59FC014, 0xE31C0801,
+          0x11A0180C,      // movne r1, r12, lsl #16
+          0x11A01821,      // movne r1, r1, lsr #16
+          0x11C610B0,      // strhne r1, [r6]
+          0xE12FFF1E, 0, 0}},
+    };
+    static constexpr u32 kClassStubSize = 0x30;
+    u32 hookAt[2] = {}, hookStub = 0;
+    u64 hookTitle = 0;
+    std::u16string foeName;
+    int foeClass = -1, renameLeft = 0;
+    u32 foeTrainer = 1;          // the trainer the call loads (by the other player's sex in the 6th generation)
+
+    static u32 BlTo(u32 at, u32 to) { return 0xEB000000u | (((to - (at + 8)) >> 2) & 0xFFFFFF); }
+    u32 StubOf(int h) const { return hookStub + u32(h) * kClassStubSize; }
+
+    // The class hooks, in place (7th generation only).  False when this game does not hold them.
+    bool installClassHook(Core::System& system) {
+        auto process = system.Kernel().GetCurrentProcess();
+        if (!process || six() || !gGen7->battle.stub) {
+            return false;
+        }
+        auto& memory = system.Memory();
+        if (hookTitle != gTitle) {
+            hookTitle = gTitle;
+            hookStub = gGen7->battle.stub + 0x500;   // after the duel's words (stub + 0x280 + 0x244)
+            for (int h = 0; h < 2; h++) {
+                const ClassHook& k = kClassHooks[h];
+                hookAt[h] = 0;
+                int found = 0;
+                for (u32 page = 0x00100000; page < gGen7->battle.stub && found < 2; page += Memory::CITRA_PAGE_SIZE) {
+                    const u8* p = memory.GetPointer(page);
+                    if (!p) {
+                        continue;
+                    }
+                    for (u32 o = 0; o + 4 * k.count <= Memory::CITRA_PAGE_SIZE; o += 4) {
+                        u32 w[7];
+                        memcpy(w, p + o, 4 * k.count);
+                        const u32 at = page + o + 4 * k.index;
+                        bool same = w[k.index] == k.words[k.index] || w[k.index] == BlTo(at, StubOf(h));
+                        for (u32 n = 0; n < k.count && same; n++) {
+                            same = n == k.index || w[n] == k.words[n];
+                        }
+                        if (same) {
+                            hookAt[h] = at;
+                            found++;
+                        }
+                    }
+                }
+                if (found != 1) {
+                    LOG_WARNING(Core, "coop battle: the trainer's class load {} found {} times, the class stays the game's", h, found);
+                    hookAt[0] = hookAt[1] = 0;
+                    return false;
+                }
+            }
+        }
+        if (!hookAt[0] || !hookAt[1] || !Readable(memory, *process, hookStub, 2 * kClassStubSize)) {
+            return false;
+        }
+        bool placed = true;
+        for (int h = 0; h < 2; h++) {
+            placed = placed && memory.Read32(hookAt[h]) == BlTo(hookAt[h], StubOf(h)) && memory.Read32(StubOf(h)) == kClassHooks[h].code[0];
+        }
+        if (placed) {
+            return true;
+        }
+        for (int h = 0; h < 2; h++) {
+            const u32 word = memory.Read32(hookAt[h]);
+            if (word != kClassHooks[h].words[kClassHooks[h].index] && word != BlTo(hookAt[h], StubOf(h))) {
+                return false;
+            }
+        }
+        for (u32 a = hookStub; a < hookStub + 2 * kClassStubSize; a += 4) {
+            const u32 w = memory.Read32(a);
+            const int h = int((a - hookStub) / kClassStubSize);
+            const u32 i = (a - StubOf(h)) / 4;
+            if (w != 0 && !(i < 9 && w == kClassHooks[h].code[i])) {
+                LOG_WARNING(Core, "coop battle: dead code {:08X} holds {:08X}, the class stays the game's", a, w);
+                return false;
+            }
+        }
+        for (int h = 0; h < 2; h++) {
+            memory.WriteBlock(*process, StubOf(h), kClassHooks[h].code, sizeof(kClassHooks[h].code));
+        }
+        system.GetCore(0).InvalidateCacheRange(hookStub, 2 * kClassStubSize);
+        for (int h = 0; h < 2; h++) {
+            memory.Write32(hookAt[h], BlTo(hookAt[h], StubOf(h)));
+            system.GetCore(0).InvalidateCacheRange(hookAt[h], 4);
+        }
+        return true;
+    }
+    void classWord(Core::System& system, u32 value) {
+        if (hookTitle != gTitle || six()) {
+            return;
+        }
+        for (int h = 0; h < 2; h++) {
+            if (hookAt[h] && system.Memory().Read32(hookAt[h]) == BlTo(hookAt[h], StubOf(h))) {
+                system.Memory().Write32(StubOf(h) + 0x20, value);
+            }
+        }
+    }
+
+    // A StrBuf of the game: a vtable in the code, its text right after it (+0x40), length < capacity.
+    static bool IsStrBuf(Memory::MemorySystem& memory, const Kernel::Process& process, u32 s) {
+        if (!s || s % 4 || !Readable(memory, process, s, 0x42)) {
+            return false;
+        }
+        const u32 vt = memory.Read32(s);
+        const u16 cap = memory.Read16(s + 8), len = memory.Read16(s + 0xA);
+        return vt >= 0x00100000 && vt < 0x01000000 && vt % 4 == 0 && memory.Read32(s + 4) == s + 0x40 && cap >= 2 && cap <= 64 &&
+               len < cap && Readable(memory, process, s + 0x40, cap * 2u);
+    }
+
+    // The trainer's name, as the battle shows it, made the other player's.  True when done.
+    // The trainer's data the call made (BSP_TRAINER_DATA: +0 the trainer's number, +0x20 the name,
+    // +0x24 the class's name, two StrBufs of the same vtable; the same in X, measured on 2026-11-30)
+    // is found in the game's heap by those words; then every copy of that name (same vtable, same
+    // text: the battle keeps its own) gets the other player's.  In X and Y the name of trainer 10
+    // was a text variable, shown empty ("You are challenged by Lass !").
+    bool renameFoe(Core::System& system) {
+        auto process = system.Kernel().GetCurrentProcess();
+        if (foeName.empty()) {
+            return true;
+        }
+        if (!process) {
+            return false;
+        }
+        auto& memory = system.Memory();
+        const u32 lo = six() ? 0x08000000 : 0x30000000, hi = six() ? 0x10000000 : 0x38000000;
+        u32 name = 0;
+        for (u32 page = lo; page < hi && !name; page += Memory::CITRA_PAGE_SIZE) {
+            const u8* p = memory.GetPointer(page);
+            if (!p) {
+                continue;
+            }
+            for (u32 off = 0; off + 0x28 <= Memory::CITRA_PAGE_SIZE; off += 4) {
+                u32 id, n, c;
+                memcpy(&id, p + off, 4);
+                if (id != foeTrainer) {
+                    continue;
+                }
+                memcpy(&n, p + off + 0x20, 4);
+                memcpy(&c, p + off + 0x24, 4);
+                if (n < lo || n >= hi || c <= n || c - n > 0x400 || !IsStrBuf(memory, *process, n) || !IsStrBuf(memory, *process, c) ||
+                    memory.Read32(n) != memory.Read32(c) || memory.Read16(n + 0xA) == 0) {
+                    continue;
+                }
+                name = n;
+                break;
+            }
+        }
+        if (!name) {
+            return false;
+        }
+        const u32 vtable = memory.Read32(name);
+        const u16 len = memory.Read16(name + 0xA);
+        std::vector<u16> old(len);
+        for (u16 i = 0; i < len; i++) {
+            old[i] = memory.Read16(name + 0x40 + 2 * i);
+        }
+        int renamed = 0;
+        for (u32 page = lo; page < hi; page += Memory::CITRA_PAGE_SIZE) {
+            const u8* p = memory.GetPointer(page);
+            if (!p) {
+                continue;
+            }
+            for (u32 off = 0; off + 8 <= Memory::CITRA_PAGE_SIZE; off += 4) {
+                u32 w[2];
+                memcpy(w, p + off, sizeof(w));
+                const u32 s = page + off;
+                if (w[0] != vtable || w[1] != s + 0x40 || !IsStrBuf(memory, *process, s) || memory.Read16(s + 0xA) != len) {
+                    continue;
+                }
+                bool same = true;
+                for (u16 i = 0; i < len && same; i++) {
+                    same = memory.Read16(s + 0x40 + 2 * i) == old[i];
+                }
+                if (!same) {
+                    continue;
+                }
+                const u16 cap = memory.Read16(s + 8);
+                const u16 chars = u16(std::min<size_t>(foeName.size(), cap - 1));
+                for (u16 i = 0; i < chars; i++) {
+                    memory.Write16(s + 0x40 + 2 * i, u16(foeName[i]));
+                }
+                memory.Write16(s + 0x40 + 2 * chars, 0);
+                memory.Write16(s + 0xA, chars);
+                renamed++;
+            }
+        }
+        LOG_INFO(Core, "coop battle: the trainer's name in {} places made the other player's", renamed);
+        return renamed > 0;
+    }
+    static std::u16string Utf16(const std::string& s) {
+        std::u16string out;
+        for (size_t i = 0; i < s.size();) {
+            const u8 c = u8(s[i]);
+            u32 cp = c, more = 0;
+            if (c >= 0xF0) cp = c & 7, more = 3;
+            else if (c >= 0xE0) cp = c & 0xF, more = 2;
+            else if (c >= 0xC0) cp = c & 0x1F, more = 1;
+            i++;
+            for (; more && i < s.size(); more--, i++) {
+                cp = cp << 6 | (u8(s[i]) & 0x3F);
+            }
+            if (cp >= 0x20 && cp < 0xD800) {
+                out.push_back(char16_t(cp));
+            }
+        }
+        return out;
+    }
+
     static bool Readable(Memory::MemorySystem& memory, const Kernel::Process& process, u32 a, u32 size) {
         return memory.IsValidVirtualAddress(process, a) && memory.IsValidVirtualAddress(process, a + size - 1);
     }
@@ -4360,10 +4637,20 @@ struct UsumBattle {
         return system.Memory().Read8(gGen7->partyKnown + kPartyCountInArray) > 0;
     }
 
-    bool start(Core::System& system, const std::vector<CoopTrade::Mon>& theirs) {
+    // name: the other player's (shown as the trainer's), sex: their hero's (0 a boy, 1 a girl, -1
+    // not known: the boy's class all the same, never the Lass).
+    bool start(Core::System& system, const std::vector<CoopTrade::Mon>& theirs, const std::string& name = {}, int sex = -1) {
         if (!ready(system) || !install(system)) {
             return false;
         }
+        foeName = Utf16(name);
+        foeClass = sex == 1 ? 4 : 5;   // Ace Trainer, a girl or a boy
+        renameLeft = 0;
+        // The 6th generation has a trainer with the hero of each sex (Pokemon Trainer Calem 130 and
+        // Serena 575 in X and Y, single battles with no items; Brendan 1 and May 4 in Omega Ruby and
+        // Alpha Sapphire, the same entry): the class, its name and its picture come with it.  The
+        // 7th has none (classes 0 and 1 have no trainer): the hook above gives trainer 1 the class.
+        foeTrainer = xy() ? (sex == 1 ? 575 : 130) : six() ? (sex == 1 ? 4 : 1) : 1;
         wanted = true;
         auto& memory = system.Memory();
         auto process = system.Kernel().GetCurrentProcess();
@@ -4413,7 +4700,7 @@ struct UsumBattle {
             for (u32 a = kXyData + 8; a < kXyData + 0x40; a += 4) {
                 memory.Write32(a, 0);
             }
-            memory.Write16(kXyData + 0x24, 10);   // trainer 10
+            memory.Write16(kXyData + 0x24, u16(foeTrainer));   // Calem or Serena (was trainer 10, a Lass)
             memory.Write32(kXyData + 0x28, 4);    // a defeat: no money lost, no Pokemon Center
             memory.Write8(xyGameData + 0x1CC, 0xEE);   // the outcome's witness
             memory.Write32(kXyData, 1);
@@ -4429,7 +4716,7 @@ struct UsumBattle {
             for (u32 a = kSixMail + 4; a < kSixParty; a += 4) {
                 memory.Write32(a, 0);
             }
-            memory.Write16(kSixMail + 0x80 + 4, 1);
+            memory.Write16(kSixMail + 0x80 + 4, u16(foeTrainer));   // Brendan or May
             memory.Write32(kSixMail + 0x1C, 1);
             memory.Write32(kSixMail + 0x2C, 1);
             for (size_t i = 0; i < foes.size(); i++) {
@@ -4457,6 +4744,11 @@ struct UsumBattle {
         memory.Write32(kFlags, 0x800);
         memory.Write32(kChange, 0);
         memory.Write32(kEventOut, 0);
+        if (installClassHook(system)) {
+            // Kept for the whole battle (the battle reads its trainer again after the call: taken back
+            // at once, the class stayed the Lass's in the lab), taken back once it is over.
+            classWord(system, 0x10000u | u32(foeClass));
+        }
         memory.Write32(kFlag, 1);
         phase = Starting;
         frames = 0;
@@ -4563,8 +4855,12 @@ struct UsumBattle {
             if (memory.Read32(kFlag) == 0) {
                 phase = Fighting;
                 frames = 0;
+                renameLeft = 30;
             } else if (frames > 150) {
                 // The game never took it (no field tick: a menu, a scene): nothing happened.
+                if (!six()) {
+                    classWord(system, 0);
+                }
                 memory.Write32(kFlag, 0);
                 clearMail(system);
                 phase = Off;
@@ -4573,6 +4869,9 @@ struct UsumBattle {
             return;
         }
         if (phase == Fighting) {
+            if (renameLeft > 0) {
+                renameLeft = renameFoe(system) ? 0 : renameLeft - 1;
+            }
             if (xy()) {
                 const u8 b = memory.Read8(xyGameData + 0x1CC);
                 if (b != 0xEE) {
@@ -4599,6 +4898,9 @@ struct UsumBattle {
                 system.Memory().Write32(kFade, 1);   // the picture back, from the field's next tick
             }
             restore(system);
+            if (!six()) {
+                classWord(system, 0);   // trainers of the game load their own class again
+            }
             if (xy() && xyMoneyKnown) {
                 const u32 save = memory.Read32(xyGameData);
                 memory.Write32(save + 0x3420, xyMoney);   // the prize of a victory undone too
@@ -4611,6 +4913,56 @@ struct UsumBattle {
 };
 UsumBattle ub;
 #include "core/usum_duel6.h"
+
+// Our hero's sex (0 a boy, 1 a girl, -1 not known): MyStatus (PKHeX MyStatus7: +4 the game, +5 the
+// sex, +0x38 the name), a save block before Misc in memory (vtable then the block, +8 in Ultra Moon:
+// Misc 0x33015208, MyStatus 0x33012810), found from Misc's object by those words.
+int OwnHeroSex(Core::System& system) {
+    static u32 known = 0;
+    auto process = system.Kernel().GetCurrentProcess();
+    if (!process) {
+        return -1;
+    }
+    auto& memory = system.Memory();
+    if (gGen7->six) {
+        // The trainer card (MyStatus6: +4 the game 24 X, 25 Y, 26 Alpha Sapphire, 27 Omega Ruby, +5
+        // the sex) at a fixed place: X and Y 0x08C79C2C, Omega Ruby and Alpha Sapphire 0x08C7D350.
+        const u32 card = gGen7->six->kind == 1 ? 0x08C79C2C : 0x08C7D350;
+        if (!memory.IsValidVirtualAddress(*process, card + 8)) {
+            return -1;
+        }
+        const u8 game6 = memory.Read8(card + 4), sex6 = memory.Read8(card + 5);
+        return game6 >= 24 && game6 <= 27 && sex6 <= 1 ? sex6 : -1;
+    }
+    const u8 game = gTitle == kUltraMoon ? 33 : gTitle == kUltraSun ? 32 : gTitle == kSun ? 30 : gTitle == kMoon ? 31 : 0;
+    if (!game) {
+        return -1;
+    }
+    rt.money.system = &system;
+    const u32 misc = rt.money.Located();
+    if (!misc) {
+        return -1;
+    }
+    const u32 vtable = memory.Read32(misc);
+    const auto fits = [&](u32 o) {
+        if (!memory.IsValidVirtualAddress(*process, o) || !memory.IsValidVirtualAddress(*process, o + 8 + 0x38 + 26) ||
+            !SameModule(memory.Read32(o), vtable) || memory.Read8(o + 8 + 4) != game || memory.Read8(o + 8 + 5) > 1) {
+            return false;
+        }
+        const u16 first = memory.Read16(o + 8 + 0x38);
+        return first >= 0x20 && first != 0xFFFF && memory.Read16(o + 8 + 0x38 + 24) == 0;
+    };
+    if (!known || !fits(known)) {
+        known = 0;
+        for (u32 o = misc - 4; o + 0x10000 > misc && o >= 0x30000000; o -= 4) {
+            if (fits(o)) {
+                known = o;
+                break;
+            }
+        }
+    }
+    return known ? memory.Read8(known + 8 + 5) : -1;
+}
 
 // The real one against one (Ultra Moon, measured on 2026-11-16).  Each console plays COMBATTRE as
 // above (its own party is the battle's client 0, the other's client 1), with the same seed, and
@@ -4690,6 +5042,7 @@ struct UsumDuel {
     bool helloSent = false, seedKnown = false, modeSent = false;
     u32 seed = 0;
     int peerEngine = -1, peerMode = -1, waited = 0;
+    int peerSex = -1;                    // the other's hero (their hello's 8th byte; older ones send 7)
     std::deque<std::vector<u8>> out;
     std::map<u16, std::vector<u8>> in;   // the other player's choices, by the server's serial number
     // This battle's.
@@ -4707,7 +5060,7 @@ struct UsumDuel {
         role = -1;
         helloSent = seedKnown = modeSent = false;
         seed = 0;
-        peerEngine = peerMode = -1;
+        peerEngine = peerMode = peerSex = -1;
         waited = 0;
         out.clear();
         in.clear();
@@ -4730,7 +5083,8 @@ struct UsumDuel {
     }
     bool take(std::vector<u8>& block) {
         if (!helloSent && role >= 0) {
-            block = {1, u8(Engine()), u8(role), u8(seed), u8(seed >> 8), u8(seed >> 16), u8(seed >> 24)};
+            const int sex = td.game.mons.system ? OwnHeroSex(*td.game.mons.system) : -1;
+            block = {1, u8(Engine()), u8(role), u8(seed), u8(seed >> 8), u8(seed >> 16), u8(seed >> 24), u8(sex < 0 ? 0xFF : sex)};
             helloSent = true;
             return true;
         }
@@ -4744,6 +5098,7 @@ struct UsumDuel {
     void put(const std::vector<u8>& block) {
         if (block.size() >= 7 && block[0] == 1) {
             peerEngine = block[1];
+            peerSex = block.size() >= 8 && block[7] <= 1 ? block[7] : -1;
             if (block[2] == 0) {
                 seed = u32(block[3]) | u32(block[4]) << 8 | u32(block[5]) << 16 | u32(block[6]) << 24;
                 seedKnown = true;
@@ -5065,6 +5420,22 @@ void UsumDuelNew() {
     }
 }
 
+// A battle between players (COMBATTRE in the A menu, the real 1 v 1 of either generation, or the
+// trade session's), and 5 seconds after it: the teams given back by the mod at its end are not a
+// change the Soul Link should count.
+bool CoopBattleOn() {
+    static int after = 0;
+    if (ub.phase != UsumBattle::Off || ud.active || d6.active || td.session.fighting()) {
+        after = 300;
+        return true;
+    }
+    if (after > 0) {
+        after--;
+        return true;
+    }
+    return false;
+}
+
 // Offered since the fade in after it (tested with two on 2026-11-12: three battles, a trade and
 // the X menu after them).  POKECOOP_3DS_BATTLE=0 turns it off.
 bool UsumBattleEnabled() {
@@ -5190,10 +5561,10 @@ bool UsumBattleCan() {
     Core::System* system = td.game.mons.system;
     return system && UsumBattleEnabled() && ub.ready(*system);
 }
-bool UsumBattleStart(const std::vector<CoopTrade::Mon>& theirs) {
+bool UsumBattleStart(const std::vector<CoopTrade::Mon>& theirs, const std::string& name) {
     Core::System* system = td.game.mons.system;
-    // A real one against one waits for the other's first words (its battle, the seed).
-    if (!system || !UsumBattleEnabled() || !ud.ready() || !ub.start(*system, theirs)) {
+    // A real one against one waits for the other's first words (its battle, the seed, their hero).
+    if (!system || !UsumBattleEnabled() || !ud.ready() || !ub.start(*system, theirs, name, ud.peerSex)) {
         return false;
     }
     ud.begin(*system);
