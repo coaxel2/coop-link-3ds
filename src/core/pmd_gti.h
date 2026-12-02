@@ -10,6 +10,7 @@
 // POKECOOP_GTI=1 l'active (POKECOOP_GTI_SEED=<hexa> : graine imposee, pour le labo).
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -248,6 +249,87 @@ constexpr u32 kGroundActorSize = 0xA94;   // la taille du bloc, ecrite en +4 de 
 constexpr int kGroundActors = 16;
 constexpr u32 kMapGlobal = 0x009F0E30, kMapVtable = 0x0082A2B0, kOffMapName = 0x14;
 
+// Le partenaire qui suit le heros au sol (Portes VU au bourg le 2026-12-01 ; Mega meme methode).  Les
+// personnages de la carte sont des blocs de `stride` octets, le heros en `hero`, les autres a
+// hero + stride * k (k de lo a hi, 0 exclu) ; position (x, z) en floats aux decalages offX, offZ ;
+// `vtable` non nul : seuls les blocs de cette classe comptent.  Le partenaire n'a pas de place fixe :
+// on retient le bloc qui bouge tout pres du heros (moins de 2.5), sinon, tant que rien n'a bouge, le
+// plus proche a moins de 1.6 (l'arrivee sur la carte ; allowStill faux : jamais, Mega, pour ne pas prendre un
+// villageois immobile pour un partenaire), et on le garde tant qu'il reste a moins de 3.
+class GroundMate {
+public:
+    void Track(Memory::MemorySystem& m, const Kernel::Process& p, u32 name, float hx, float hz, u32 hero, u32 stride,
+               int lo, int hi, u32 vtable, u32 offX, u32 offZ, HeroPlace& out, bool allowStill = true) {
+        tick_++;
+        if (name != mapSeen_) {
+            mapSeen_ = name;
+            mate_ = kNone;
+            for (int i = 0; i < kMax; i++) {
+                movedAt_[i] = 0;
+                lastX_[i] = lastZ_[i] = 0.0f;
+            }
+        }
+        int best = kNone, stillK = kNone;
+        float bestD = 2.5f, still = 1.6f;
+        for (int k = lo; k <= hi && k - lo < kMax; k++) {
+            if (k == 0) {
+                continue;
+            }
+            const int i = k - lo;
+            const u32 b = hero + stride * u32(k);   // k negatif : l'arithmetique modulo 2^32 suffit
+            if (!Readable(m, p, b, std::max(offX, offZ) + 4)) {
+                if (k > 0) {
+                    break;
+                }
+                lastX_[i] = lastZ_[i] = 0.0f;
+                continue;
+            }
+            if (vtable && m.Read32(b) != vtable) {
+                lastX_[i] = lastZ_[i] = 0.0f;
+                continue;
+            }
+            float q[2];
+            const u32 w[2] = {m.Read32(b + offX), m.Read32(b + offZ)};
+            memcpy(q, w, 8);
+            if (!std::isfinite(q[0]) || !std::isfinite(q[1])) {
+                continue;
+            }
+            if ((lastX_[i] != 0.0f || lastZ_[i] != 0.0f) && std::fabs(q[0] - lastX_[i]) + std::fabs(q[1] - lastZ_[i]) > 0.01f) {
+                movedAt_[i] = tick_;
+            }
+            lastX_[i] = q[0];
+            lastZ_[i] = q[1];
+            const float d = std::fabs(q[0] - hx) + std::fabs(q[1] - hz);
+            if (k == mate_ && d < 3.0f) {
+                best = k;
+                bestD = -1.0f;   // deja retenu : il reste
+            } else if (bestD >= 0.0f && d < bestD && movedAt_[i] && tick_ - movedAt_[i] < 60) {
+                best = k;
+                bestD = d;
+            } else if (allowStill && bestD >= 0.0f && d < 1.6f && d < still) {
+                stillK = k;   // personne n'a encore bouge : le plus proche, colle au heros
+                still = d;
+            }
+        }
+        if (best == kNone && stillK != kNone) {
+            best = stillK;
+        }
+        mate_ = best;
+        out.partner = mate_ != kNone;
+        if (out.partner) {
+            out.partnerX = lastX_[mate_ - lo];
+            out.partnerZ = lastZ_[mate_ - lo];
+        }
+    }
+
+private:
+    static constexpr int kMax = 24, kNone = -1000;
+    u32 tick_ = 0, mapSeen_ = 0;
+    float lastX_[kMax] = {}, lastZ_[kMax] = {};
+    u32 movedAt_[kMax] = {};
+    int mate_ = kNone;
+};
+
 inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, HeroPlace& out) {
     if (DungeonObject(m, p) || !Readable(m, p, kGroundGlobal, 4) || !Readable(m, p, kMapGlobal, 4)) {
         return false;
@@ -279,64 +361,10 @@ inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, He
     out.cellX = out.cellY = -1;
     out.sliding = true;
     out.zone = 0x54000000u | name;   // 'T'
-    // Le partenaire qui suit (VU au bourg) : les personnages de la carte sont des blocs de
-    // kGroundActorSize octets a la suite de celui du heros, place en +0xA8 ; le partenaire n'a pas de
-    // place fixe parmi eux.  On retient celui qui bouge tout pres du heros (sinon, tant que rien n'a
-    // bouge, le plus proche colle au heros), et on le garde tant qu'il reste pres.
-    static u32 tick = 0, mapSeen = 0;
-    static float lastX[kGroundActors] = {}, lastZ[kGroundActors] = {};
-    static u32 movedAt[kGroundActors] = {};
-    static int mate = 0;
-    tick++;
-    if (name != mapSeen) {
-        mapSeen = name;
-        mate = 0;
-        for (int k = 0; k < kGroundActors; k++) {
-            movedAt[k] = 0;
-            lastX[k] = lastZ[k] = 0.0f;
-        }
-    }
-    int best = 0, stillK = 0;
-    float bestD = 2.5f, still = 1.6f;
-    for (int k = 1; k < kGroundActors; k++) {
-        const u32 b = hero + kGroundActorSize * k;
-        if (!Readable(m, p, b + kOffGroundPos, 12)) {
-            break;
-        }
-        float q[3];
-        for (int i = 0; i < 3; i++) {
-            const u32 v = m.Read32(b + kOffGroundPos + 4 * i);
-            memcpy(&q[i], &v, 4);
-        }
-        if (!std::isfinite(q[0]) || !std::isfinite(q[2])) {
-            continue;
-        }
-        if ((lastX[k] != 0.0f || lastZ[k] != 0.0f) && std::fabs(q[0] - lastX[k]) + std::fabs(q[2] - lastZ[k]) > 0.01f) {
-            movedAt[k] = tick;
-        }
-        lastX[k] = q[0];
-        lastZ[k] = q[2];
-        const float d = std::fabs(q[0] - f[0]) + std::fabs(q[2] - f[2]);
-        if (k == mate && d < 3.0f) {
-            best = k;
-            bestD = -1.0f;   // deja retenu : il reste
-        } else if (bestD >= 0.0f && d < bestD && movedAt[k] && tick - movedAt[k] < 60) {
-            best = k;
-            bestD = d;
-        } else if (bestD >= 0.0f && d < 1.6f && d < still) {
-            stillK = k;   // personne n'a encore bouge : le plus proche, colle au heros (l'arrivee sur la carte)
-            still = d;
-        }
-    }
-    if (!best && stillK) {
-        best = stillK;
-    }
-    mate = best;
-    out.partner = mate != 0;
-    if (out.partner) {
-        out.partnerX = lastX[mate];
-        out.partnerZ = lastZ[mate];
-    }
+    // Le partenaire qui suit (VU au bourg) : voir GroundMate.
+    static GroundMate mates;
+    mates.Track(m, p, name, f[0], f[2], hero, kGroundActorSize, 1, kGroundActors - 1, 0, kOffGroundPos,
+                kOffGroundPos + 8, out);
     return true;
 }
 
@@ -464,10 +492,19 @@ public:
                     target = e.slot;
                 }
             } else {
+                // Un ennemi apparu en cours d'etage : de preference un apparu de la meme espece, le plus
+                // ancien encore debout (l'aleatoire d'apparition diverge entre les jeux, le rang ne dit
+                // pas l'espece) ; a defaut, celui du meme rang.
+                u16 oldest = 0xFFFF;
                 for (int i = 1; i < kSlots; i++) {
+                    if (spawn_[i] && species_[i] == e.species && spawn_[i] < oldest && Alive(m, unit0, L, i)) {
+                        oldest = spawn_[i];
+                        target = i;
+                    }
+                }
+                for (int i = 1; i < kSlots && target < 0; i++) {
                     if (spawn_[i] == e.spawn && Alive(m, unit0, L, i)) {
                         target = i;
-                        break;
                     }
                 }
             }

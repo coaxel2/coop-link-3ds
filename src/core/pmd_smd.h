@@ -178,7 +178,9 @@ inline bool HeroPosition(Memory::MemorySystem& m, const Kernel::Process& p, Hero
 // un autre personnage).  Le nom de la carte en UTF-16 en G+0xA8 ("TW00_HOME01" la maison, "TW00_ALL"
 // le village) fait la zone.  [0x967490] (le donjon) vaut 0 au sol.
 constexpr u32 kGroundGlobal = 0x00967578, kGroundVtable = 0x0089D168;
+constexpr u32 kOffGroundPlayerAlt = 0x28;
 constexpr u32 kOffGroundPlayer = 0x9C, kOffGroundName = 0xA8;
+constexpr u32 kGroundActorStride = 0xB00;
 constexpr u32 kActorVtable = 0x008AA064, kOffPlayerX = 0x18, kOffPlayerZ = 0x1C, kOffPlayerY = 0x20;
 
 inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, HeroPlace& out) {
@@ -189,8 +191,18 @@ inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, He
     if (!g || !Readable(m, p, g, kOffGroundName + 48) || m.Read32(g) != kGroundVtable) {
         return false;
     }
-    const u32 player = m.Read32(g + kOffGroundPlayer);
-    if (player < 4 || !Readable(m, p, player - 4, kOffPlayerY + 8) || m.Read32(player - 4) != kActorVtable) {
+    // Le personnage dirige : [G+0x9C] au village et dans la maison ; dans la salle de la guilde (VU le
+    // 2026-12-02, TW00_SCHOOL0..) [G+0x9C] est un autre objet et le heros (le bloc qui bouge avec les
+    // touches) est [G+0x28], son voisin immobile [G+0x98].
+    u32 player = 0;
+    for (u32 off : {kOffGroundPlayer, kOffGroundPlayerAlt}) {
+        const u32 cand = m.Read32(g + off);
+        if (cand >= 4 && Readable(m, p, cand - 4, kOffPlayerY + 8) && m.Read32(cand - 4) == kActorVtable) {
+            player = cand;
+            break;
+        }
+    }
+    if (!player) {
         return false;   // pas de personnage dirige (une scene)
     }
     float f[3];
@@ -212,6 +224,12 @@ inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, He
     out.cellX = out.cellY = -1;
     out.sliding = true;
     out.zone = 0x54000000u | name;   // 'T'
+    // Le partenaire qui suit : les personnages de la carte sont des blocs de 0xB00 octets (vtable
+    // 0x8AA064, VU au village le 2026-12-02 : le heros est le bloc 1, les autres a +/- k * 0xB00),
+    // place x en +0x1C, z en +0x20 du bloc.  Meme choix que Portes (PmdGti::GroundMate).
+    static PmdGti::GroundMate mates;
+    mates.Track(m, p, name, f[0], f[2], player - 4, kGroundActorStride, -2, 14, kActorVtable, kOffPlayerX + 4,
+                kOffPlayerZ + 4, out, false);
     return true;
 }
 

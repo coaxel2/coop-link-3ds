@@ -14,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -37,6 +38,7 @@
 #include "core/CoopLook.h"
 #include "core/CoopRoulette.h"
 #include "core/CoopTrade.h"
+#include "core/CoopRescue.h"
 #include "common/logging/log.h"
 #include "core/core.h"
 #include "core/hle/kernel/process.h"
@@ -234,6 +236,9 @@ enum : u8 {
     kModelAsk = 9,  // a model came with blocks this player never got: everyone sends theirs whole again
     kGtiSeed = 10,  // Les Portes de l'Infini : la graine partagee de l'hote (u32), chaque seconde
     kPmdKo = 11,    // Donjon Mystere 3DS : un ennemi mis K.O. ici (PmdGti::KoShare::Event)
+    kMail = 12,     // a joiner to the host: the code of its mailbox room (see MailboxThread), not relayed
+    kGtiCount = 14, // Donjon Mystere 3DS : le nombre d'entrees dans un donjon de ce joueur (u32), relaye par l'hote
+    kRescue = 13,   // the host to a new joiner: "first code:secret", the key of the fallback channel (CoopRescue.h)
 };
 
 // A player's pose: each part of their hero, as the bones of that draw relative to the body's
@@ -408,6 +413,9 @@ struct State {
     bool linkUp = false;         // the host has a joiner, or the joiner is with its host
     int seat = 0;                // ours: the host is 0, a joiner learns its own
     std::string roomCode;
+    std::string mailCode;                // a joiner: its mailbox's code, once the relay gave it
+    std::vector<std::string> mailCodes;  // the host: the joiners' mailboxes
+    std::string rescueOrigin, rescueSecret;  // fallback channel when host and joiners lose the relay together
     std::vector<u8> poseOut;     // the next pose to send
     bool poseDirty = false;
     std::vector<u8> soulOut;     // the Soul Link message to send
@@ -461,6 +469,8 @@ struct State {
     bool modelAsk = false;                   // to send: a kModelAsk
     // Les Portes de l'Infini (pmd_gti.h), sous le verrou : la graine que l'hote annonce, celle recue.
     u32 gtiSeedOut = 0;
+    u32 gtiCountOut = 0, gtiCountIn = 0;                     // entrees dans un donjon : les miennes, le plus grand compte des autres
+    std::chrono::steady_clock::time_point gtiCountSent{};
     u32 gtiSeedIn = 0;
     std::chrono::steady_clock::time_point gtiSent{};
     size_t modelRate = 40000;                // bytes a second (USUM_MODEL_RATE)
@@ -480,6 +490,16 @@ Socket Dial() {
     a.sin_family = AF_INET;
     a.sin_port = htons(kRelayPort);
     inet_pton(AF_INET, kRelayHost, &a.sin_addr);
+    // The lab only (never set for a player): POKECOOP_RELAY_ADDR=ip:port sends the room through a local
+    // proxy that adds the latency and the cuts of a real Internet line.
+    if (const char* lab = getenv("POKECOOP_RELAY_ADDR")) {
+        const std::string v = lab;
+        const size_t c = v.rfind(':');
+        if (c != std::string::npos) {
+            inet_pton(AF_INET, v.substr(0, c).c_str(), &a.sin_addr);
+            a.sin_port = htons(static_cast<uint16_t>(atoi(v.c_str() + c + 1)));
+        }
+    }
     if (connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0) {
         CloseSocket(s);
         return kNoSocket;
@@ -698,6 +718,10 @@ std::string Collect(u8 seat, std::chrono::steady_clock::time_point& lastPos, std
     }
     st.koOut.clear();
     const auto now = std::chrono::steady_clock::now();
+    if (st.gtiCountOut && now - st.gtiCountSent > std::chrono::seconds(2)) {
+        AppendFrame(out, seat, kGtiCount, &st.gtiCountOut, sizeof(st.gtiCountOut));
+        st.gtiCountSent = now;
+    }
     // Nothing before the player has been on the field once (the title screen).
     if (st.out.magic[0] == 'U' && (st.outDirty || now - lastPos > std::chrono::seconds(1))) {
         AppendFrame(out, seat, kPos, &st.out, sizeof(st.out));
@@ -802,6 +826,13 @@ void Deliver(int seat, u8 kind, const std::string& data) {
             st.koIn.push_back(e);
         }
         break;
+    case kGtiCount:
+        if (data.size() == sizeof(u32)) {
+            u32 n = 0;
+            memcpy(&n, data.data(), sizeof(u32));
+            st.gtiCountIn = std::max(st.gtiCountIn, n);
+        }
+        break;
     case kGtiSeed:
         if (seat == 0 && data.size() == sizeof(u32)) {   // seule celle de l'hote compte
             memcpy(&st.gtiSeedIn, data.data(), sizeof(u32));
@@ -846,6 +877,8 @@ void WriteCodeFile(const std::string& code) {
     }
 }
 
+void PostCode(const std::string& code);
+
 void RunHost() {
     Socket control = Dial();
     if (control == kNoSocket) {
@@ -864,6 +897,29 @@ void RunHost() {
         st.seat = 0;
     }
     WriteCodeFile(code);
+    PostCode(code);
+    {
+        std::string origin, secret;
+        {
+            std::lock_guard g(st.lock);
+            if (st.rescueSecret.empty()) {
+                st.rescueSecret = CoopRescue::newSecret();
+                st.rescueOrigin = code;
+            }
+            origin = st.rescueOrigin;
+            secret = st.rescueSecret;
+        }
+        if (code != origin) {
+            std::thread([origin, secret, code]() {
+                for (int i = 0; i < 6; ++i) {
+                    if (CoopRescue::put(origin, secret, code)) {
+                        return;
+                    }
+                    std::this_thread::sleep_for(std::chrono::seconds(5));
+                }
+            }).detach();
+        }
+    }
     SetNonBlocking(control);
     struct Pending {
         Socket s;
@@ -975,6 +1031,14 @@ void RunHost() {
                     p.s = kNoSocket;
                     const u8 you = u8(seat);
                     AppendFrame(peers[seat].tx, 0, kWelcome, &you, 1);
+                    {
+                        std::string key;
+                        {
+                            std::lock_guard g(st.lock);
+                            key = st.rescueOrigin + ":" + st.rescueSecret;
+                        }
+                        AppendFrame(peers[seat].tx, 0, kRescue, key.data(), key.size());
+                    }
                     std::string joined;
                     AppendFrame(joined, u8(seat), kJoined, nullptr, 0);
                     for (int o = 1; o < kSeats; ++o) {
@@ -1006,8 +1070,18 @@ void RunHost() {
             std::string data;
             int got = 0;
             while (ok && (got = l.Next(seat, kind, data)) == 1) {
+                if (kind == kMail && !data.empty() && data.size() <= 12) {
+                    std::lock_guard g(st.lock);
+                    if (std::find(st.mailCodes.begin(), st.mailCodes.end(), data) == st.mailCodes.end()) {
+                        st.mailCodes.push_back(data);
+                        if (st.mailCodes.size() > 16) {
+                            st.mailCodes.erase(st.mailCodes.begin());
+                        }
+                    }
+                    continue;
+                }
                 if (kind != kPos && kind != kPose && kind != kSoul && kind != kTrade && kind != kModel && kind != kModelAsk &&
-                    kind != kPmdKo) {
+                    kind != kPmdKo && kind != kGtiCount) {
                     continue;
                 }
                 std::string frame;
@@ -1047,7 +1121,12 @@ void RunJoin() {
     if (s == kNoSocket) {
         return;
     }
-    SendLine(s, "PMRELAY1 JOIN " + st.code + " " + std::to_string(kWireVersion) + " " + SafeName(st.name) + "\n");
+    std::string room;
+    {
+        std::lock_guard g(st.lock);
+        room = st.code;
+    }
+    SendLine(s, "PMRELAY1 JOIN " + room + " " + std::to_string(kWireVersion) + " " + SafeName(st.name) + "\n");
     std::string line;
     if (!ReadLine(s, line, 20000) || line.rfind("OK", 0) != 0) {
         CloseSocket(s);
@@ -1063,8 +1142,19 @@ void RunJoin() {
         st.modelWhole = true;
     }
     auto lastPos = std::chrono::steady_clock::now() - std::chrono::seconds(2);
-    std::string pose;
+    std::string pose, mailSent;
     while (true) {
+        {
+            std::string mail;
+            {
+                std::lock_guard g(st.lock);
+                mail = st.mailCode;
+            }
+            if (!mail.empty() && mail != mailSent) {
+                AppendFrame(host.tx, 0, kMail, mail.data(), mail.size());
+                mailSent = mail;
+            }
+        }
         host.tx += Collect(0xFF, lastPos, pose);
         if (host.tx.size() < 64 * 1024) {
             host.tx += pose;
@@ -1088,6 +1178,10 @@ void RunJoin() {
             if (kind == kWelcome && data.size() == 1) {
                 std::lock_guard g(st.lock);
                 st.seat = u8(data[0]);
+            } else if (kind == kRescue && data.size() > 33 && data[data.size() - 33] == ':') {
+                std::lock_guard g(st.lock);
+                st.rescueOrigin = data.substr(0, data.size() - 33);
+                st.rescueSecret = data.substr(data.size() - 32);
             } else {
                 Deliver(seat, kind, data);
             }
@@ -1098,6 +1192,108 @@ void RunJoin() {
     }
     host.Shut();
     ForgetAll();
+}
+
+// A room code as the relay makes them: letters and digits.
+bool RoomCodeOk(const std::string& c) {
+    if (c.empty() || c.size() > 12) {
+        return false;
+    }
+    for (char ch : c) {
+        if (!isalnum(static_cast<unsigned char>(ch))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The host, with a new room code: to every joiner's mailbox, each in its own short thread (a mailbox
+// gone with its joiner costs its own wait, not the room's).  A busy relay is tried again.
+void PostCode(const std::string& code) {
+    std::vector<std::string> boxes;
+    {
+        std::lock_guard g(st.lock);
+        boxes = st.mailCodes;
+    }
+    for (const std::string& box : boxes) {
+        std::thread([box, code]() {
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                if (attempt) {
+                    std::this_thread::sleep_for(std::chrono::seconds(6));
+                }
+                Socket s = Dial();
+                if (s == kNoSocket) {
+                    continue;
+                }
+                std::string line;
+                SendLine(s, "PMRELAY1 JOIN " + box + " " + std::to_string(kWireVersion) + " " + SafeName(st.name) + "\n");
+                bool told = false;
+                if (ReadLine(s, line, 20000) && line.rfind("OK", 0) == 0) {
+                    SendLine(s, "PMCOOP NEWCODE " + code + "\n");
+                    ReadLine(s, line, 3000);            // the mailbox closes once it has read it
+                    told = true;
+                }
+                CloseSocket(s);
+                if (told || line.rfind("ERR NOROOM", 0) == 0) {
+                    return;
+                }
+            }
+        }).detach();
+    }
+}
+
+// A joiner's mailbox: a room of its own on the relay, for the host's new code after the host lost
+// the relay.  Kept up as long as the game runs, made again when the relay drops it.
+void MailboxThread() {
+    while (true) {
+        Socket control = Dial();
+        std::string line;
+        if (control != kNoSocket &&
+            SendLine(control, "PMRELAY1 HOST " + std::to_string(kWireVersion) + " " + SafeName(st.name) + "\n") &&
+            ReadLine(control, line, 20000) && line.rfind("OK ", 0) == 0 && RoomCodeOk(line.substr(3))) {
+            const std::string box = line.substr(3);
+            {
+                std::lock_guard g(st.lock);
+                st.mailCode = box;
+            }
+            auto lastControl = std::chrono::steady_clock::now();
+            while (std::chrono::steady_clock::now() - lastControl < std::chrono::seconds(120)) {
+                if (!Readable(control, 1000)) {
+                    continue;
+                }
+                if (!ReadLine(control, line, 5000)) {
+                    break;
+                }
+                lastControl = std::chrono::steady_clock::now();
+                if (line.rfind("PING", 0) == 0) {
+                    SendLine(control, "PONG\n");
+                } else if (line.rfind("JOIN ", 0) == 0) {
+                    Socket s = Dial();
+                    if (s == kNoSocket) {
+                        continue;
+                    }
+                    std::string got;
+                    if (SendLine(s, "PMRELAY1 ACCEPT " + box + " " + line.substr(5) + "\n") && ReadLine(s, got, 20000) &&
+                        got.rfind("OK", 0) == 0 && ReadLine(s, got, 10000) && got.rfind("PMCOOP NEWCODE ", 0) == 0) {
+                        const std::string code = got.substr(15);
+                        if (RoomCodeOk(code)) {
+                            std::lock_guard g(st.lock);
+                            st.code = code;
+                        }
+                    }
+                    CloseSocket(s);
+                }
+            }
+        }
+        if (control != kNoSocket) {
+            CloseSocket(control);
+        }
+        {
+            std::lock_guard g(st.lock);
+            st.mailCode.clear();
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(6));
+    }
 }
 
 void NetworkThread() {
@@ -1112,6 +1308,21 @@ void NetworkThread() {
             RunHost();
         } else {
             RunJoin();
+            // No room found: the host may be back under a new code that only the project's server knows.
+            std::string origin, secret, have;
+            {
+                std::lock_guard g(st.lock);
+                origin = st.rescueOrigin;
+                secret = st.rescueSecret;
+                have = st.code;
+            }
+            if (!secret.empty()) {
+                const std::string fresh = CoopRescue::get(origin, secret);
+                if (!fresh.empty() && fresh != have) {
+                    std::lock_guard g(st.lock);
+                    st.code = fresh;
+                }
+            }
         }
         std::this_thread::sleep_for(std::chrono::seconds(6)); // the relay's floor is 5 s
     }
@@ -1413,6 +1624,9 @@ void CheckEnvironment() {
         }
         st.online = true;
         std::thread(NetworkThread).detach();
+        if (st.mode != "host") {
+            std::thread(MailboxThread).detach();
+        }
     }
     if (const char* mods = getenv("POKECOOP_MODS")) {
         // The casino: the roulette (Select) and the blackjack (Start).
@@ -5757,6 +5971,11 @@ struct GtiState {
     PmdGti::KoShare ko;         // K.O. et experience partages dans les donjons
     u32 koFrame = 0;
     u32 roomSeed = 0;           // la graine de l'hote, tiree une fois pour toute la session (Mega et Portes)
+    u32 entries = 0;            // les donjons finis ou recommences par l'hote : une nouvelle graine a chaque fois
+    u32 goneFrames = 0;         // images de suite sans donjon
+    bool wasIn = false;
+    s32 lastFloor = -1;
+    u32 lastDungeon = 0;
 };
 GtiState gti;
 
@@ -5787,20 +6006,55 @@ bool GtiFrame(Core::System& system) {
     {
         std::lock_guard g(st.lock);
         gti.link = st.linkUp;
+        // La graine de base : celle que l'hote tire une fois pour la session et annonce (VU au labo le
+        // 2026-11-20 : sa graine naturelle changeait a chaque entree, l'ordre d'entree comptait).
+        (void)natural;
         if (host) {
-            // L'hote annonce une graine fixe pour la session, dans les deux jeux (VU au labo le
-            // 2026-11-20, Mega puis Portes : avec sa graine naturelle, qui change a chaque entree dans
-            // un donjon, un invite entre avant l'hote recevait l'ancienne et n'avait pas le meme 1F ;
-            // l'etage ne depend plus que de (graine de session, donjon, etage), quel que soit l'ordre).
-            (void)natural;
             while (!gti.roomSeed) {
                 gti.roomSeed = PmdGti::SharedFromNatural(u32(std::random_device{}()) ^ u32(NowMs()));
             }
             st.gtiSeedOut = gti.roomSeed;
-            gti.shared = st.gtiSeedOut;
-        } else {
-            gti.shared = st.gtiSeedIn;
         }
+        const u32 base = host ? gti.roomSeed : st.gtiSeedIn;
+        // Une nouvelle graine a chaque nouvelle entree dans un donjon, pour chacun : chaque joueur compte
+        // ses entrees (le donjon disparait 60 images de suite, ou, dans le donjon, l'etage redescend ou le
+        // n° change : le raccourci du labo) et annonce son compte ; tous utilisent le plus grand compte
+        // connu.  Deux joueurs qui sortent ensemble ont le meme compte (meme graine a l'entree suivante),
+        // un joueur qui refait un donjon seul le fait monter et tout le monde passe a la graine suivante.
+        // L'evenement a lieu a la sortie, bien avant la creation du 1F suivant.
+        {
+            u32 d = 0, id = 0;
+            s32 floor = -1;
+            if (process) {
+                auto& mem = system.Memory();
+                d = gti.smd ? PmdSmd::DungeonObject(mem, *process) : PmdGti::DungeonObject(mem, *process);
+                if (d) {
+                    id = mem.Read8(d + PmdGti::kOffDungeonId);
+                    floor = s32(mem.Read32(d + (gti.smd ? PmdSmd::kOffFloor : PmdGti::kOffFloor)));
+                }
+            }
+            bool event = false;
+            if (d) {
+                gti.goneFrames = 0;
+                if (gti.wasIn && (floor < gti.lastFloor || id != gti.lastDungeon)) {
+                    event = true;   // retour a l'etage 0 ou autre donjon sans etre sorti
+                }
+                gti.wasIn = true;
+                gti.lastFloor = floor;
+                gti.lastDungeon = id;
+            } else if (gti.wasIn && ++gti.goneFrames >= 60) {
+                gti.wasIn = false;   // sorti du donjon (60 images de suite, pas une lecture manquee)
+                event = true;
+            }
+            if (event) {
+                gti.entries++;
+                st.gtiCountOut = gti.entries;
+                st.gtiCountSent = {};   // annonce tout de suite
+            }
+        }
+        const u32 count = std::max(gti.entries, st.gtiCountIn);
+        const u32 mixed = base + count * 0x9E3779B9u;
+        gti.shared = base ? PmdGti::SharedFromNatural(mixed ? mixed : 1u) : 0;
     }
     if (gti.labSeed) {
         gti.shared = gti.labSeed;
