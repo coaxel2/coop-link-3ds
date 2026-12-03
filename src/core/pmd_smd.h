@@ -178,7 +178,7 @@ inline bool HeroPosition(Memory::MemorySystem& m, const Kernel::Process& p, Hero
 // un autre personnage).  Le nom de la carte en UTF-16 en G+0xA8 ("TW00_HOME01" la maison, "TW00_ALL"
 // le village) fait la zone.  [0x967490] (le donjon) vaut 0 au sol.
 constexpr u32 kGroundGlobal = 0x00967578, kGroundVtable = 0x0089D168;
-constexpr u32 kOffGroundPlayerAlt = 0x28;
+constexpr u32 kOffGroundCompanion = 0x98;
 constexpr u32 kOffGroundPlayer = 0x9C, kOffGroundName = 0xA8;
 constexpr u32 kGroundActorStride = 0xB00;
 constexpr u32 kActorVtable = 0x008AA064, kOffPlayerX = 0x18, kOffPlayerZ = 0x1C, kOffPlayerY = 0x20;
@@ -191,15 +191,35 @@ inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, He
     if (!g || !Readable(m, p, g, kOffGroundName + 48) || m.Read32(g) != kGroundVtable) {
         return false;
     }
-    // Le personnage dirige : [G+0x9C] au village et dans la maison ; dans la salle de la guilde (VU le
-    // 2026-12-02, TW00_SCHOOL0..) [G+0x9C] est un autre objet et le heros (le bloc qui bouge avec les
-    // touches) est [G+0x28], son voisin immobile [G+0x98].
+    // Le personnage dirige (VU au labo le 2026-12-03).  Chapitre 2 (village, maison) : [G+0x9C].  Ensuite
+    // [G+0x9C] n'est plus un acteur ; [G+0x98] est le COMPAGNON (acteur de vtable 0x8AA064 : le partenaire
+    // qui suit au village, TW00_ALL ; a la guilde TW00_SCHOOL02 le voisin du heros) et le heros est
+    // l'acteur du tableau (blocs de 0xB00 octets) le plus proche de lui.
+    auto actorAt = [&](u32 c) {
+        return c >= 4 && Readable(m, p, c - 4, kOffPlayerY + 8) && m.Read32(c - 4) == kActorVtable;
+    };
+    auto place = [&](u32 c, float& x, float& z) {
+        const u32 vx = m.Read32(c + kOffPlayerX), vz = m.Read32(c + kOffPlayerZ);
+        memcpy(&x, &vx, 4);
+        memcpy(&z, &vz, 4);
+        return std::isfinite(x) && std::isfinite(z) && std::fabs(x) < 2000.0f && std::fabs(z) < 2000.0f;
+    };
     u32 player = 0;
-    for (u32 off : {kOffGroundPlayer, kOffGroundPlayerAlt}) {
-        const u32 cand = m.Read32(g + off);
-        if (cand >= 4 && Readable(m, p, cand - 4, kOffPlayerY + 8) && m.Read32(cand - 4) == kActorVtable) {
-            player = cand;
-            break;
+    const u32 comp = m.Read32(g + kOffGroundCompanion);
+    const bool haveComp = actorAt(comp);
+    if (actorAt(m.Read32(g + kOffGroundPlayer))) {
+        player = m.Read32(g + kOffGroundPlayer);
+    } else if (haveComp) {
+        float cx, cz, best = 6.0f;
+        if (place(comp, cx, cz)) {
+            for (int k = -14; k <= 14; k++) {
+                const u32 c = comp + kGroundActorStride * u32(k);
+                float x, z;
+                if (k != 0 && actorAt(c) && place(c, x, z) && std::fabs(x - cx) + std::fabs(z - cz) < best) {
+                    best = std::fabs(x - cx) + std::fabs(z - cz);
+                    player = c;
+                }
+            }
         }
     }
     if (!player) {
@@ -227,6 +247,13 @@ inline bool GroundPosition(Memory::MemorySystem& m, const Kernel::Process& p, He
     // Le partenaire qui suit : les personnages de la carte sont des blocs de 0xB00 octets (vtable
     // 0x8AA064, VU au village le 2026-12-02 : le heros est le bloc 1, les autres a +/- k * 0xB00),
     // place x en +0x1C, z en +0x20 du bloc.  Meme choix que Portes (PmdGti::GroundMate).
+    float mx, mz;
+    if (haveComp && comp != player && place(comp, mx, mz)) {
+        out.partner = true;   // le compagnon du chapitre 3 et suivants : [G+0x98]
+        out.partnerX = mx;
+        out.partnerZ = mz;
+        return true;
+    }
     static PmdGti::GroundMate mates;
     mates.Track(m, p, name, f[0], f[2], player - 4, kGroundActorStride, -2, 14, kActorVtable, kOffPlayerX + 4,
                 kOffPlayerZ + 4, out, false);
