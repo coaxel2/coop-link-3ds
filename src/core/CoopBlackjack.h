@@ -109,27 +109,30 @@ public:
 		return 0;
 	}
 
-	// Draws the table in a w x h area (240 x 160 at least).  put(x, y, r, g, b).
+	// Draws the table in a w x h area (240 x 160 at least; a Game Boy's 160 x 144 gets a compact
+	// layout).  put(x, y, r, g, b).
 	template <typename Put>
 	void draw(int w, int h, Put put) const {
 		if (!m_open) {
 			return;
 		}
 		Painter<Put> p{ w, h, put };
-		const int left = std::max(0, (w - 240) / 2), top = std::max(0, (h - 160) / 2);
-		p.fill(left, top, 240, 160, 14, 70, 44);                      // the felt
-		p.frame(left, top, 240, 160, 214, 172, 74);
-		p.text(left + 120 - 54, top + 5, "BLACKJACK", 255, 214, 102, 2);
+		const bool small = w < 240;
+		const int W = small ? 160 : 240, H = small ? 144 : 160;
+		const int left = std::max(0, (w - W) / 2), top = std::max(0, (h - H) / 2);
+		p.fill(left, top, W, H, 14, 70, 44);                      // the felt
+		p.frame(left, top, W, H, 214, 172, 74);
+		p.text(left + W / 2 - 54, top + (small ? 4 : 5), "BLACKJACK", 255, 214, 102, 2);
 
 		const bool hidden = m_state == State::Player;
-		int y = top + 23;
+		int y = top + (small ? 19 : 23);
 		std::string dealer = "CROUPIER";
 		if (!m_dealer.empty()) {
 			dealer += " " + (hidden ? std::string("?") : std::to_string(detail::total(m_dealer)));
 		}
 		p.text(left + 8, y, dealer, 200, 230, 210, 1);
-		hand(p, left + 8, y + 9, m_dealer, hidden);
-		y += 52;
+		hand(p, left + 8, y + 9, m_dealer, hidden, small);
+		y += small ? 43 : 52;
 		std::string player = "TOI";
 		if (!m_player.empty()) {
 			player += " " + std::to_string(detail::total(m_player));
@@ -138,22 +141,41 @@ public:
 			player += "  DOUBL\x02";
 		}
 		p.text(left + 8, y, player, 200, 230, 210, 1);
-		hand(p, left + 8, y + 9, m_player, false);
+		hand(p, left + 8, y + 9, m_player, false, small);
 
-		y = top + 127;
-		p.text(left + 8, y, "ARGENT", 150, 200, 170, 1);
-		p.text(left + 50, y, m_moneyKnown ? CoopRoulette::detail::money(m_lastMoney) : std::string("?"), 255, 255, 255, 1);
 		const uint32_t stake = m_state == State::Betting ? stakeValue(m_lastMoney) : m_handStake;
 		const bool tooMuch = m_moneyKnown && m_state == State::Betting && stake > m_lastMoney;
-		p.text(left + 128, y, "MISE", 150, 200, 170, 1);
-		p.text(left + 158, y, CoopRoulette::detail::money(stake), 255, tooMuch ? 110 : 255, tooMuch ? 110 : 255, 1);
-		y += 11;
+		y = top + (small ? 105 : 127);
+		p.text(left + 8, y, "ARGENT", 150, 200, 170, 1);
+		p.text(left + (small ? 50 : 50), y, m_moneyKnown ? CoopRoulette::detail::money(m_lastMoney) : std::string("?"), 255, 255, 255, 1);
+		if (small) {
+			y += 10;
+			p.text(left + 8, y, "MISE", 150, 200, 170, 1);
+			p.text(left + 50, y, CoopRoulette::detail::money(stake), 255, tooMuch ? 110 : 255, tooMuch ? 110 : 255, 1);
+		} else {
+			p.text(left + 128, y, "MISE", 150, 200, 170, 1);
+			p.text(left + 158, y, CoopRoulette::detail::money(stake), 255, tooMuch ? 110 : 255, tooMuch ? 110 : 255, 1);
+		}
+		y += small ? 11 : 11;
 		if (!m_message.empty()) {
-			p.text(left + 8, y, m_message, m_messageColor[0], m_messageColor[1], m_messageColor[2], 1);
+			std::vector<std::string> lines{ m_message };
+			const size_t cut = m_message.find(" : ");
+			if (small && int(m_message.size()) * 6 > W - 12 && cut != std::string::npos) {
+				lines = { m_message.substr(0, cut), m_message.substr(cut + 3) };
+			}
+			for (const std::string& line : lines) {
+				p.text(left + 8, y, line, m_messageColor[0], m_messageColor[1], m_messageColor[2], 1);
+				y += 9;
+			}
 		} else if (m_state == State::Player) {
-			p.text(left + 8, y, canDouble() ? "A CARTE  B RESTER  R DOUBLER" : "A CARTE  B RESTER", 255, 214, 102, 1);
+			p.text(left + (small ? 4 : 8), y, canDouble() ? (small ? "A CARTE B RESTER R DOUBLE" : "A CARTE  B RESTER  R DOUBLER") : "A CARTE  B RESTER", 255, 214, 102, 1);
 		} else if (m_state == State::Betting) {
-			p.text(left + 8, y, "L R MISE  A DONNER  B QUITTER", 255, 214, 102, 1);
+			if (small) {
+				p.text(left + 8, y, "L R MISE  A DONNER", 255, 214, 102, 1);
+				p.text(left + 8, y + 9, "B QUITTER", 255, 214, 102, 1);
+			} else {
+				p.text(left + 8, y, "L R MISE  A DONNER  B QUITTER", 255, 214, 102, 1);
+			}
 		}
 	}
 
@@ -225,24 +247,25 @@ private:
 
 	// A row of cards, closer together when there are many.
 	template <typename Put>
-	void hand(const Painter<Put>& p, int x, int y, const std::vector<int>& cards, bool hideSecond) const {
+	void hand(const Painter<Put>& p, int x, int y, const std::vector<int>& cards, bool hideSecond, bool small = false) const {
 		const int n = int(cards.size());
-		const int step = n <= 8 ? 27 : 216 / n;
+		const int cw = small ? 22 : 24, ch = small ? 30 : 32;
+		const int step = small ? (n <= 6 ? 25 : std::max(4, (160 - 16 - cw) / std::max(1, n - 1))) : (n <= 8 ? 27 : 216 / n);
 		for (int i = 0; i < n; i++) {
 			const int cx = x + i * step;
 			if (hideSecond && i == 1) {
-				p.fill(cx, y, 24, 32, 40, 60, 140);
-				p.frame(cx, y, 24, 32, 230, 230, 240);
-				p.frame(cx + 3, y + 3, 18, 26, 120, 150, 220);
+				p.fill(cx, y, cw, ch, 40, 60, 140);
+				p.frame(cx, y, cw, ch, 230, 230, 240);
+				p.frame(cx + 3, y + 3, cw - 6, ch - 6, 120, 150, 220);
 				continue;
 			}
 			const int c = cards[i];
 			const bool red = detail::suit(c) == 1 || detail::suit(c) == 2;
 			const uint8_t r = red ? 200 : 20, g = red ? 30 : 20, b = red ? 40 : 30;
-			p.fill(cx, y, 24, 32, 250, 250, 245);
-			p.frame(cx, y, 24, 32, 90, 90, 90);
+			p.fill(cx, y, cw, ch, 250, 250, 245);
+			p.frame(cx, y, cw, ch, 90, 90, 90);
 			p.text(cx + 3, y + 3, detail::rankName(c), r, g, b, 1);
-			p.bits(cx + 10, y + 16, detail::kSuits[detail::suit(c)], r, g, b);
+			p.bits(cx + (small ? 8 : 10), y + (small ? 17 : 16), detail::kSuits[detail::suit(c)], r, g, b);
 		}
 	}
 
@@ -618,7 +641,7 @@ public:
 		if (m_bannerFrames > 0 && !isOpen()) {
 			Blackjack::Painter<Put> p{ w, h, put };
 			// Below the Soul Link's banners (CoopNuzlocke.h, from the top edge).
-			const int bw = 200, left = std::max(0, (w - bw) / 2), top = std::min(42, std::max(0, h - 30));
+			const int bw = std::min(200, w - 8), left = std::max(0, (w - bw) / 2), top = std::min(42, std::max(0, h - 30));
 			p.fill(left, top, bw, 30, 14, 70, 44);
 			p.frame(left, top, bw, 30, 214, 172, 74);
 			p.text(left + (bw - int(m_banner.size()) * 6) / 2, top + 6, m_banner, 120, 230, 140, 1);

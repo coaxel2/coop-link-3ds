@@ -17,3 +17,35 @@ IDI_ICON1               ICON                    "../../dist/azahar.ico"
 //
 
 0                       RT_MANIFEST             "../../dist/azahar.manifest"
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// Version information (Coop Link)
+//
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     2126,2,0,0
+PRODUCTVERSION  2126,2,0,0
+FILEFLAGSMASK   0x3fL
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Coop Link"
+            VALUE "FileDescription",  "Coop Link 3DS (based on Azahar)"
+            VALUE "FileVersion",      "2126.2"
+            VALUE "InternalName",     "Coop Link 3DS"
+            VALUE "LegalCopyright",   "Azahar Emulator Project, GPLv2 or later"
+            VALUE "OriginalFilename", "Coop Link 3DS.exe"
+            VALUE "ProductName",      "Coop Link 3DS"
+            VALUE "ProductVersion",   "2126.2"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

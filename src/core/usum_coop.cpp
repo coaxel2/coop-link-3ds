@@ -39,6 +39,7 @@
 #include "core/CoopRoulette.h"
 #include "core/CoopTrade.h"
 #include "core/CoopRescue.h"
+#include "core/CoopNotice.h"
 #include "common/logging/log.h"
 #include "core/core.h"
 #include "core/hle/kernel/process.h"
@@ -148,6 +149,9 @@ struct Gen7Game {
     // while the game's script went on: a hero in the truck for the eye, the game still in the
     // town (the place and the zone never written again, the scene never over).
     u32 sceneWord = 0;
+    // 6th generation: the money (Misc's u32 at +8; PKHeX Misc6) at a fixed place, the badges' byte
+    // (one bit per badge) 4 bytes after it.  X: 0x08C6A69C, Omega Ruby: 0x08C6DDD0.
+    u32 moneyAt = 0;
 };
 constexpr Gen7Game kUsum = {0x30001B20, 0x007B3E38, 0x300019CC, 0x33F7F9B8, 0x310, {0x200, 0x250, 0x258}, 0,
                             {0x7B33C8, 0x71AFB4, 0x649DDC, 0x398FD0, 0x5B9A00, 0x6D4000,
@@ -160,9 +164,9 @@ constexpr Gen7Game kSunMoon = {0x30001B00, 0x0077EBC4, 0x300019AC, 0x34195D84, 0
 // every state, 2026-11-16).  No money and no battle yet (zero).
 // X and Y: no busy word (0x6436B0 is 1 and 0 in X with the menu, but stays 1 in Y, menu or not):
 // the guess from the X key stays (UsumTrade::menuGuess).
-constexpr Gen7Game kXY = {0, 0, 0x00640B2C, 0x08CE1C5C, 0, {0, 0, 0}, 2, {}, 0x0818290C, 0.18f, 25, 20, true, 0, &kXyBattle, 0x08C67180};
-constexpr Gen7Game kOmegaRubyGame = {0, 0, 0x08187BD4, 0x08CF71F0, 0, {0, 0, 0}, 3, {}, 0x08187BF4, 0.18f, 25, 20, true, 0x0066F9CC, &kOrBattle, 0, 0x08603AC8};
-constexpr Gen7Game kAlphaSapphireGame = {0, 0, 0x08187BD4, 0x08CF71F0, 0, {0, 0, 0}, 3, {}, 0x08187BF4, 0.18f, 25, 20, true, 0x0066F9CC, &kAsBattle, 0, 0x08603AC8};
+constexpr Gen7Game kXY = {0, 0, 0x00640B2C, 0x08CE1C5C, 0, {0, 0, 0}, 2, {}, 0x0818290C, 0.18f, 25, 20, true, 0, &kXyBattle, 0x08C67180, 0, 0x08C6A69C};
+constexpr Gen7Game kOmegaRubyGame = {0, 0, 0x08187BD4, 0x08CF71F0, 0, {0, 0, 0}, 3, {}, 0x08187BF4, 0.18f, 25, 20, true, 0x0066F9CC, &kOrBattle, 0, 0x08603AC8, 0x08C6DDD0};
+constexpr Gen7Game kAlphaSapphireGame = {0, 0, 0x08187BD4, 0x08CF71F0, 0, {0, 0, 0}, 3, {}, 0x08187BF4, 0.18f, 25, 20, true, 0x0066F9CC, &kAsBattle, 0, 0x08603AC8, 0x08C6DDD0};
 const Gen7Game* GameOf(u64 title) {
     if (title == kUltraMoon || title == kUltraSun) {
         return &kUsum;
@@ -1129,9 +1133,13 @@ void RunJoin() {
     SendLine(s, "PMRELAY1 JOIN " + room + " " + std::to_string(kWireVersion) + " " + SafeName(st.name) + "\n");
     std::string line;
     if (!ReadLine(s, line, 20000) || line.rfind("OK", 0) != 0) {
+        if (line.rfind("ERR NOROOM", 0) == 0) {
+            CoopNotice::roomMissing();   // a first try with an unknown code: the banner says so
+        }
         CloseSocket(s);
         return;
     }
+    CoopNotice::linked();
     SetNonBlocking(s);
     Link host;
     host.s = s;
@@ -1324,7 +1332,7 @@ void NetworkThread() {
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::seconds(6)); // the relay's floor is 5 s
+        std::this_thread::sleep_for(std::chrono::seconds(CoopNotice::retrySeconds(6))); // the relay's floor is 5 s
     }
 }
 
@@ -3343,6 +3351,17 @@ private:
             return false;
         }
         auto& memory = system->Memory();
+        if (gGen7->moneyAt) {
+            // The 6th generation: the money has a fixed place (no search).  Not while no game is
+            // loaded (the title screen's money is not the save's).
+            if (!memory.IsValidVirtualAddress(*process, gGen7->moneyAt) || !memory.IsValidVirtualAddress(*process, gGen7->moneyAt + 7) ||
+                !UsumPartyLoaded(*system) || memory.Read32(gGen7->moneyAt) > kMoneyMax) {
+                misc = 0;
+                return false;
+            }
+            misc = gGen7->moneyAt - kMoneyInMisc;
+            return true;
+        }
         if (misc && Fits(memory, *process, misc) && memory.Read32(misc) == vtable) {
             return true;
         }
@@ -3552,6 +3571,14 @@ public:
     int badges() override {
         if (!misc) {
             return -1;
+        }
+        if (gGen7->moneyAt) {
+            const u32 bits = system->Memory().Read8(gGen7->moneyAt + 4);
+            int n = 0;
+            for (int b = 0; b < 8; b++) {
+                n += (bits >> b) & 1;
+            }
+            return n;
         }
         const u32 raw = system->Memory().Read32(misc + kStampsInMisc);
         int n = 0;
@@ -5979,6 +6006,20 @@ struct GtiState {
 };
 GtiState gti;
 
+// The joiner's banner for a code the relay does not know (CoopNotice.h), over whatever else is drawn.
+void NoticeFrame() {
+    if (!CoopNotice::wrongCode().load() || st.pixels.empty()) {
+        return;
+    }
+    if (!st.hasPixels) {
+        std::fill(st.pixels.begin(), st.pixels.end(), 0);
+    }
+    CoopNotice::draw(kOverlayWidth, kOverlayHeight, [](int x, int y, u8 r, u8 g, u8 b) {
+        st.pixels[y * kOverlayWidth + x] = Rgba(r, g, b);
+    });
+    st.hasPixels = true;
+}
+
 bool GtiFrame(Core::System& system) {
     if (!gti.checked) {
         u64 title = 0;
@@ -6097,6 +6138,7 @@ bool GtiFrame(Core::System& system) {
     } else {
         st.hasPixels = false;
     }
+    NoticeFrame();
     return true;
 }
 
@@ -6123,6 +6165,7 @@ void FrameUpdate(Core::System& system) {
     if (st.online) {
         TradeFrame(system, st.hasPixels);
     }
+    NoticeFrame();
 }
 
 u32 GameButtons(u32 pad) {

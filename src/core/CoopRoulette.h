@@ -23,6 +23,7 @@
 #include <cwchar>
 #include <random>
 #include <string>
+#include <vector>
 
 namespace CoopRoulette {
 
@@ -259,28 +260,32 @@ public:
 		return 0;
 	}
 
-	// Draws the roulette in a w x h area (240 x 160 at least).  put(x, y, r, g, b).
+	// Draws the roulette in a w x h area (240 x 160 at least; a Game Boy's 160 x 144 gets a compact
+	// layout).  put(x, y, r, g, b).
 	template <typename Put>
 	void draw(int w, int h, Put put) const {
 		if (!m_open) {
 			return;
 		}
 		Painter<Put> p{ w, h, put };
-		const int left = std::max(0, (w - 240) / 2), top = std::max(0, (h - 160) / 2);
-		p.fill(left, top, 240, 160, 18, 22, 34);
-		p.frame(left, top, 240, 160, 214, 172, 74);
-		p.text(left + 120 - 4 * 12, top + 5, "ROULETTE", 255, 214, 102, 2);
+		const bool small = w < 240;
+		const int W = small ? 160 : 240, H = small ? 144 : 160;
+		const int left = std::max(0, (w - W) / 2), top = std::max(0, (h - H) / 2);
+		p.fill(left, top, W, H, 18, 22, 34);
+		p.frame(left, top, W, H, 214, 172, 74);
+		p.text(left + W / 2 - 4 * 12, top + (small ? 4 : 5), "ROULETTE", 255, 214, 102, 2);
 
 		// The wheel, as a strip of pockets going by under a marker.
 		const double pos = m_position;
-		const int cell = 26, stripY = top + 26, stripH = 24, centre = left + 120;
+		const int cell = small ? 20 : 26, stripY = top + (small ? 21 : 26), stripH = small ? 18 : 24, centre = left + W / 2;
+		const int edge = small ? 4 : 6;
 		const int base = int(pos), offset = int((pos - base) * cell);
-		p.fill(left + 6, stripY - 2, 228, stripH + 4, 14, 70, 44);   // the felt
+		p.fill(left + edge, stripY - 2, W - 2 * edge, stripH + 4, 14, 70, 44);   // the felt
 		for (int k = -5; k <= 5; k++) {
 			const int idx = ((base + k) % 37 + 37) % 37;
 			const int n = detail::kWheel[idx];
 			const int x = centre - cell / 2 + k * cell - offset;
-			if (x + cell <= left + 6 || x >= left + 234) {
+			if (x + cell <= left + edge || x >= left + W - edge) {
 				continue;
 			}
 			uint8_t r = 10, g = 10, b = 12;
@@ -289,44 +294,55 @@ public:
 			} else if (detail::isRed(n)) {
 				r = 196, g = 36, b = 48;
 			}
-			p.fillClipped(x + 1, stripY, cell - 2, stripH, r, g, b, left + 6, left + 234);
+			p.fillClipped(x + 1, stripY, cell - 2, stripH, r, g, b, left + edge, left + W - edge);
 			const std::string s = std::to_string(n);
 			const int tx = x + cell / 2 - int(s.size()) * 3;
-			if (tx >= left + 6 && tx + int(s.size()) * 6 <= left + 234) {
-				p.text(tx, stripY + 8, s, 255, 255, 255, 1);
+			if (tx >= left + edge && tx + int(s.size()) * 6 <= left + W - edge) {
+				p.text(tx, stripY + (small ? 5 : 8), s, 255, 255, 255, 1);
 			}
 		}
 		p.fill(centre - 1, stripY - 4, 3, 4, 255, 214, 102);
 		p.fill(centre - 1, stripY + stripH, 3, 4, 255, 214, 102);
 
-		int y = top + 60;
+		const int lx = left + (small ? 6 : 8), vx = left + (small ? 48 : 70), hx = left + (small ? 126 : 196);
+		int y = top + (small ? 47 : 60);
 		const bool known = m_moneyKnown;
 		const uint32_t shown = m_lastMoney;
-		p.text(left + 8, y, "ARGENT", 150, 160, 190, 1);
-		p.text(left + 70, y, known ? detail::money(shown) : std::string("?"), 255, 255, 255, 1);
-		y += 13;
+		p.text(lx, y, "ARGENT", 150, 160, 190, 1);
+		p.text(vx, y, known ? detail::money(shown) : std::string("?"), 255, 255, 255, 1);
+		y += small ? 12 : 13;
 		const uint32_t stake = stakeValue(shown);
 		const bool tooMuch = known && stake > shown;
-		p.text(left + 8, y, "MISE", 150, 160, 190, 1);
-		p.text(left + 70, y, detail::money(stake), 255, tooMuch ? 110 : 255, tooMuch ? 110 : 255, 1);
-		p.text(left + 196, y, "L R", 120, 130, 160, 1);
-		y += 13;
-		p.text(left + 8, y, "PARI", 150, 160, 190, 1);
+		p.text(lx, y, "MISE", 150, 160, 190, 1);
+		p.text(vx, y, detail::money(stake), 255, tooMuch ? 110 : 255, tooMuch ? 110 : 255, 1);
+		p.text(hx, y, "L R", 120, 130, 160, 1);
+		y += small ? 12 : 13;
+		p.text(lx, y, "PARI", 150, 160, 190, 1);
 		std::string bet = m_bet == detail::Straight ? "NUM\x02RO " + std::to_string(m_number) : detail::betName(m_bet);
-		p.text(left + 70, y, bet, 255, 214, 102, 1);
-		p.text(left + 196, y, m_bet == detail::Straight ? "< > ^v" : "< >", 120, 130, 160, 1);
-		y += 13;
-		p.text(left + 8, y, "GAIN", 150, 160, 190, 1);
-		p.text(left + 70, y, "x" + std::to_string(detail::multiplier(m_bet)) + " : " + detail::money(stake * uint32_t(detail::multiplier(m_bet))),
+		p.text(vx, y, bet, 255, 214, 102, 1);
+		p.text(hx - (small ? 6 : 0), y, m_bet == detail::Straight ? "< > ^v" : "< >", 120, 130, 160, 1);
+		y += small ? 12 : 13;
+		p.text(lx, y, "GAIN", 150, 160, 190, 1);
+		p.text(vx, y, "x" + std::to_string(detail::multiplier(m_bet)) + " : " + detail::money(stake * uint32_t(detail::multiplier(m_bet))),
 		       200, 210, 230, 1);
-		y += 17;
+		y += small ? 15 : 17;
 
 		if (!m_message.empty()) {
-			p.fill(left + 6, y - 3, 228, 14, m_messageColor[0] / 5, m_messageColor[1] / 5, m_messageColor[2] / 5);
-			p.text(left + 120 - int(m_message.size()) * 3, y, m_message, m_messageColor[0], m_messageColor[1], m_messageColor[2], 1);
+			// On a narrow screen, "RESULT : GAIN" goes over two lines.
+			std::vector<std::string> lines{ m_message };
+			const size_t cut = m_message.find(" : ");
+			if (small && int(m_message.size()) * 6 > W - 8 && cut != std::string::npos) {
+				lines = { m_message.substr(0, cut), m_message.substr(cut + 3) };
+			}
+			const int boxH = int(lines.size()) * 10 + 4;
+			p.fill(left + edge, y - 3, W - 2 * edge, boxH, m_messageColor[0] / 5, m_messageColor[1] / 5, m_messageColor[2] / 5);
+			for (const std::string& line : lines) {
+				p.text(left + W / 2 - int(line.size()) * 3, y, line, m_messageColor[0], m_messageColor[1], m_messageColor[2], 1);
+				y += 10;
+			}
 		}
 		const char* help = m_state == State::Spinning ? "LA BILLE TOURNE..." : "A : LANCER    B : QUITTER";
-		p.text(left + 120 - int(strlen(help)) * 3, top + 146, help, 150, 160, 190, 1);
+		p.text(left + W / 2 - int(strlen(help)) * 3, top + H - (small ? 11 : 14), help, 150, 160, 190, 1);
 	}
 
 	// For the test labs: one line of state.
